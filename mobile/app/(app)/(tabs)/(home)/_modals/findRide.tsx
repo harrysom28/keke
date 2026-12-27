@@ -45,6 +45,12 @@ import { useKeyboardSheetLayout } from "@/hooks/useKeyboardInset";
 import { useCombinedSafeInsets } from "@/hooks/useCombinedSafeInsets";
 import { useSheetHeight } from "@/hooks/useSheetHeight";
 
+/**
+ * Handle (~25) + back/close row (~36) + sheet padding and gap (~24), all outside the measured
+ * step. Under-counting this pushes the step's button into the system navigation area.
+ */
+const SHEET_CHROME_PX = 84;
+
 interface Props {
   bottomSheetRef: React.RefObject<BottomSheetMethods>;
   getActiveRide: () => void;
@@ -54,6 +60,8 @@ interface Props {
   onSheetClose?: () => void;
   /** Location step is 1. Home uses this to frame pickup and dropoff on the map. */
   onStepChange?: (step: number) => void;
+  /** Reports how much of the screen the open sheet covers (0 when closed), so the map can frame above it. */
+  onHeightChange?: (height: number) => void;
   /** True while the find-ride bottom sheet is open — gates GPS + keyboard focus. */
   sheetOpen?: boolean;
   initialDropoff?: {
@@ -63,7 +71,7 @@ interface Props {
   } | null;
 }
 
-const FindRideSheet = ({ bottomSheetRef, getActiveRide, onRideBooked, onSheetClose, onStepChange, sheetOpen = false, initialDropoff }: Props) => {
+const FindRideSheet = ({ bottomSheetRef, getActiveRide, onRideBooked, onSheetClose, onStepChange, sheetOpen = false, onHeightChange, initialDropoff }: Props) => {
   const { apiConfig } = useContext(AppContext);
   const { ride } = useSelector(AppDetailsState);
   const dispatch = useDispatch();
@@ -90,7 +98,7 @@ const FindRideSheet = ({ bottomSheetRef, getActiveRide, onRideBooked, onSheetClo
     measuredContent: step === 2 || step === 3 ? measuredContent : null,
     cap: 0.75,
   });
-  const contentMaxHeight = Math.max(240, vehicleSheetCap.height - 48);
+  const contentMaxHeight = Math.max(240, vehicleSheetCap.height - SHEET_CHROME_PX);
   const contentHeightRef = useRef(0);
   // True content height of the location step, kept even after we cap the sheet
   // so a second (smaller) layout from the scroll viewport cannot shrink it again.
@@ -111,11 +119,7 @@ const FindRideSheet = ({ bottomSheetRef, getActiveRide, onRideBooked, onSheetClo
     if (!measured || measured <= 50) return;
 
     if (stepRef.current === 2 || stepRef.current === 3) {
-      // Handle (~25) + close row (~36) + sheet padding/gap (~24) sit outside
-      // DriverView/SelectVehicleView. Under-counting this chrome clips the
-      // sticky footer into the system nav bar.
-      const chrome = stepRef.current === 3 ? 84 : 48;
-      const next = Math.round(measured + chrome);
+      const next = Math.round(measured + SHEET_CHROME_PX);
       setMeasuredContent((prev) =>
         prev != null && Math.abs(prev - next) <= 8 ? prev : next
       );
@@ -241,6 +245,8 @@ const FindRideSheet = ({ bottomSheetRef, getActiveRide, onRideBooked, onSheetClo
 
   useFocusEffect(
     useCallback(() => {
+      // Closed: let Android's back button do its normal job.
+      if (!sheetOpen) return;
       const backAction = () => {
         handleBack();
         return true;
@@ -254,7 +260,7 @@ const FindRideSheet = ({ bottomSheetRef, getActiveRide, onRideBooked, onSheetClo
       return () => {
         backHandler.remove();
       };
-    }, [step])
+    }, [handleBack, sheetOpen])
   );
 
   const createRide = async (
@@ -653,6 +659,10 @@ const FindRideSheet = ({ bottomSheetRef, getActiveRide, onRideBooked, onSheetClo
   // the nav bar). No step-specific insets.bottom subtraction.
   const sheetHeightAboveNav = Math.max(200, Math.round(sheetHeight));
 
+  useEffect(() => {
+    onHeightChange?.(sheetOpen ? sheetHeightAboveNav : 0);
+  }, [onHeightChange, sheetOpen, sheetHeightAboveNav]);
+
   // Don't render the BottomSheet at all if there's no valid content
   const content = useMemo(() => RenderView(), [RenderView]);
   
@@ -667,14 +677,16 @@ const FindRideSheet = ({ bottomSheetRef, getActiveRide, onRideBooked, onSheetClo
   };
 
   const sheetCloseButton = (
-    <View style={tw`flex-row justify-end items-center mb-1`}>
+    <View style={[tw`flex-row items-center mb-1`, { justifyContent: step > 1 ? "flex-start" : "flex-end" }]}>
       <TouchableOpacity
+        accessibilityRole="button"
+        accessibilityLabel={step > 1 ? "Back" : "Close"}
         onPress={handleBack}
         style={tw`h-[32px] w-[32px] items-center justify-center bg-black rounded-full`}
         activeOpacity={0.7}
         hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
       >
-        <AntDesign name="close" size={18} color="white" />
+        <AntDesign name={step > 1 ? "arrow-left" : "close"} size={18} color="white" />
       </TouchableOpacity>
     </View>
   );
@@ -695,6 +707,7 @@ const FindRideSheet = ({ bottomSheetRef, getActiveRide, onRideBooked, onSheetClo
         disableBodyPanning={true}
         style={sheetStyle}
         closeOnDragDown={true}
+        android_closeOnBackPress={false}
         onClose={handleSheetClosed}
       >
         {sheetCloseButton}
@@ -717,6 +730,7 @@ const FindRideSheet = ({ bottomSheetRef, getActiveRide, onRideBooked, onSheetClo
       disableBodyPanning={true}
       style={sheetStyle}
       closeOnDragDown={true}
+      android_closeOnBackPress={false}
       onClose={handleSheetClosed}
     >
       {sheetCloseButton}

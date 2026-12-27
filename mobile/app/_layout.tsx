@@ -7,6 +7,7 @@ import * as SplashScreen from "expo-splash-screen";
 import AppStore, { persistor } from "@/store";
 import NotificationAlert from "@/components/NotificationAlert";
 import NotificationBanner from "@/components/NotificationBanner";
+import { OfflineBanner } from "@/components/OfflineBanner";
 import { LocationDisclosureHost } from "@/components/LocationDisclosureHost";
 import notificationManager, {
   NotificationPayload,
@@ -355,6 +356,7 @@ const NotificationBootstrap = () => {
     }
 
     notificationManager.initPusherListener(userId);
+    return () => notificationManager.stopPusherListener();
   }, [pusherReady, userId]);
 
   useNotificationSocket(userId, token ?? undefined);
@@ -519,6 +521,7 @@ function RootLayout() {
                     <GlobalAuthGuard />
                     <NotificationBootstrap />
                   </PortalProvider>
+                  <OfflineBanner />
                 </BottomSheetModalProvider>
               </GlobalContext>
             </PersistGate>

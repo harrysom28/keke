@@ -142,6 +142,70 @@ export async function flagRideAsStaleTimeout(ride, stillStale = {}) {
   return true;
 }
 
+/** How long after losing signal a driver can still pick the trip up again. */
+const RESUME_WINDOW_MS = 3 * 60 * 60 * 1000;
+
+/**
+ * The driver is back after their trip was closed for lost signal: reopen it, so they can end it and be paid. Without
+ * this a dead zone of 15 minutes takes the trip away from both apps for good.
+ * Not when it is old, was reviewed by an admin, or either person is on another trip by now.
+ */
+export async function resumeTimedOutTrip(driverId) {
+  const closedForSignal = {
+    driver: driverId,
+    status: 'issue_flagged',
+    completed_by: 'system',
+    completion_reason: 'timeout',
+    updatedAt: { $gt: new Date(Date.now() - RESUME_WINDOW_MS) },
+  };
+  const ride = await Ride.findOne(closedForSignal).sort({ updatedAt: -1 }).select('_id rider').lean();
+  if (!ride) return null;
+  const [driverBusy, riderBusy] = await Promise.all([
+    Ride.findActiveRideForDriver(driverId),
+    Ride.findActiveRideForRider(ride.rider),
+  ]);
+  if (driverBusy || riderBusy) return null;
+
+  const now = new Date();
+  const resumed = await Ride.findOneAndUpdate(
+    { ...closedForSignal, _id: ride._id },
+    {
+      $set: { status: 'in-progress', completed_by: null, completion_reason: null, flag: null, lastDriverLocationAt: now },
+      $push: { statusHistory: { status: 'in-progress', timestamp: now, note: 'Driver back online; trip resumed' } },
+    },
+    { new: true }
+  );
+  if (!resumed) return null;
+
+  await Driver.updateOne({ _id: driverId }, { $set: { isAvailable: false } });
+  logger.info(`Trip ${ride._id} resumed: driver ${driverId} is back online`);
+  const rideId = ride._id.toString();
+  await emitTripEventToRiderAndDriver(resumed, 'trip:driver_online', { rideId, resumed: true });
+  try {
+    await logRideAudit({
+      rideId: ride._id,
+      action: 'driver_reconnected',
+      initiatedBy: null,
+      initiatedByRole: 'system',
+      details: { resumedFrom: 'issue_flagged' },
+    });
+    const { sendToUser } = await import('./notificationService.js');
+    await sendToUser(ride.rider, 'rider', {
+      title: 'Your trip is back on',
+      message: 'Your driver is connected again, so your trip continues.',
+      type: 'alert',
+      priority: 'high',
+      screen: 'home',
+      ride_id: ride._id,
+      event_key: 'trip_resumed',
+      data: { subType: 'trip_resumed', rideId },
+    });
+  } catch (err) {
+    logger.warn(`Trip resumed notice failed for ride ${rideId}: ${err.message}`);
+  }
+  return resumed;
+}
+
 class StaleTripService {
   constructor() {
     this.intervalId = null;
@@ -272,6 +336,8 @@ class StaleTripService {
       const stuckPrePickupRides = await Ride.find({
         status: { $in: ['accepted', 'driver_en_route', 'arrived'] },
         updatedAt: { $lt: prePickupCutoff },
+        // A booking is accepted long before its pickup: the driver is only late once that time has passed.
+        $or: [{ isScheduled: { $ne: true } }, { scheduledAt: null }, { scheduledAt: { $lt: prePickupCutoff } }],
       }).select(
         '_id rider driver status paymentMethod paymentStatus fare statusHistory acceptedAt arrivedAt completed_by completion_reason cancellation'
       );

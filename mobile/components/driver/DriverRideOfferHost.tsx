@@ -8,7 +8,9 @@ import React, {
 import { Vibration } from "react-native";
 import { Portal } from "@gorhom/portal";
 import { BottomSheetMethods } from "@devvie/bottom-sheet";
-import axios from "axios";
+import apiClient from "@/utils/apiClient";
+import { isTemporaryFailure } from "@/utils/connectivity";
+import { useOnResume } from "@/hooks/useConnectivity";
 import { useDispatch, useSelector } from "react-redux";
 import { useRouter } from "expo-router";
 
@@ -107,7 +109,7 @@ export default function DriverRideOfferHost() {
   );
 
   const refreshCurrentOffer = useCallback(() => {
-    axios
+    apiClient
       .get(DRIVER_CURRENT_RIDE_OFFER, apiConfig)
       .then(({ data }) => {
         const offerRide = data?.data?.ride ?? null;
@@ -130,7 +132,7 @@ export default function DriverRideOfferHost() {
         showOffer(mapApiOfferToRide(offerRide as Record<string, unknown>));
       })
       .catch((err) => {
-        if (err?.response?.status === 404 || isRateLimitError(err)) {
+        if (err?.response?.status === 404 || isTemporaryFailure(err)) {
           return;
         }
         const errorMessage = getErrorMessage(
@@ -232,6 +234,9 @@ export default function DriverRideOfferHost() {
     const interval = setInterval(refreshCurrentOffer, OFFER_POLL_MS);
     return () => clearInterval(interval);
   }, [driverPendingRideOffer, refreshCurrentOffer]);
+
+  // An offer may have arrived, or gone, while the phone was asleep or without signal.
+  useOnResume(refreshCurrentOffer);
 
   useEffect(
     () => () => {

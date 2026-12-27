@@ -7,12 +7,12 @@ export const DEVVIE_SHEET_CHROME_PX = 56;
 export const SHEET_MAX_HEIGHT_RATIO = 0.92;
 
 /**
- * Auto-size @devvie/bottom-sheet to content, capped at ~92% of screen.
+ * Auto-size @devvie/bottom-sheet to content, capped at `maxRatio` of the screen.
  * Attach `onBodyLayout` to the column that wraps ScrollView + footer.
  */
-export function useDevvieSheetHeight() {
+export function useDevvieSheetHeight(maxRatio = SHEET_MAX_HEIGHT_RATIO) {
   const { height: screenHeight } = useWindowDimensions();
-  const maxSheetHeight = screenHeight * SHEET_MAX_HEIGHT_RATIO;
+  const maxSheetHeight = screenHeight * maxRatio;
   const maxBodyHeight = maxSheetHeight - DEVVIE_SHEET_CHROME_PX;
   const [measuredBodyHeight, setMeasuredBodyHeight] = useState(0);
 

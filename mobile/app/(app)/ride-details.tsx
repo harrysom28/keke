@@ -194,9 +194,9 @@ export default function RideDetailsScreen() {
         <View style={tw`mb-6`}>
           <View style={tw`flex-row items-start`}>
             <View style={tw`mr-3`}>
-              <Entypo name="location-pin" size={20} color="#F44336" style={tw`mt-0.5`} />
+              <Entypo name="location-pin" size={20} color="#3C8F7C" style={tw`mt-0.5`} />
               <View style={tw`w-0.5 h-8 ml-2 border-l-2 border-dashed border-[#C8C7CC]`} />
-              <Entypo name="location-pin" size={20} color="#4CAF50" />
+              <Entypo name="location-pin" size={20} color="#F44336" />
             </View>
             <View style={tw`flex-1`}>
               <Text style={tw`text-base text-[#242E42] font-medium mb-1`} numberOfLines={2}>

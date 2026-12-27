@@ -1018,9 +1018,9 @@ export const validationRules = {
 
   // Create review
   createReview: [
+    // Rider apps before this fix do not send it; the controller then uses their latest trip.
     body('rideId')
-      .notEmpty()
-      .withMessage('Ride ID is required')
+      .optional({ values: 'falsy' })
       .isMongoId()
       .withMessage('Invalid ride ID'),
     body('rating')

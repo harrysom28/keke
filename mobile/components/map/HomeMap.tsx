@@ -10,9 +10,9 @@ import React, {
   useState,
   memo,
 } from "react";
-import { ActivityIndicator, StyleSheet, Text, View } from "react-native";
+import { ActivityIndicator, StyleSheet, View, useWindowDimensions } from "react-native";
 import MapView from "react-native-map-clustering";
-import { Marker, Polyline, PROVIDER_GOOGLE } from "react-native-maps";
+import { Polyline, PROVIDER_GOOGLE } from "react-native-maps";
 import { useSelector } from "react-redux";
 
 import { LiveDriverMarker } from "@/components/find-ride/LiveDriverMarker";
@@ -20,24 +20,23 @@ import { LocationEngine } from "@/src/engines/locationEngine";
 import { DriverEngine } from "@/src/engines/driverEngine";
 import { UserMarker } from "@/src/components/UserMarker";
 import { DriverMarker } from "@/src/components/DriverMarker";
-import { PickupPulseMarker } from "./PickupPulseMarker";
+import { frameMap, type MapArea } from "@/utils/frameMap";
+import { RoutePin } from "./RoutePin";
 import { AppDetailsState } from "@/store/AppSlice";
-import { isDriverNearby, haversineKm } from "@/utils/haversine";
+import { isDriverNearby } from "@/utils/haversine";
 import type { LatLng } from "@/utils/polylineDecoder";
 import type { DriverMapItem } from "@/src/types/driver";
 
-const MAP_PADDING_BY_STATE: Record<MapState, { top: number; bottom: number; left: number; right: number }> = {
-  idle: { top: 120, bottom: 85, left: 40, right: 40 },
-  searching: { top: 120, bottom: 420, left: 40, right: 40 },
-  route: { top: 120, bottom: 420, left: 40, right: 40 },
-  active: { top: 120, bottom: 420, left: 40, right: 40 },
-};
+/** The least height the visible map may shrink to. */
+const MIN_VISIBLE_MAP_PX = 80;
 const LEGAL_LABEL_INSETS_BY_STATE: Record<MapState, { top: number; left: number; bottom: number; right: number }> = {
   idle: { top: 0, left: 8, bottom: 6, right: 0 },
   searching: { top: 0, left: 8, bottom: 6, right: 0 },
   route: { top: 0, left: 8, bottom: 6, right: 0 },
   active: { top: 0, left: 8, bottom: 6, right: 0 },
 };
+/** Bottom to top: route line (1, 2), nearby kekes, you, pickup and drop-off, your driver. */
+const MAP_LAYER = { nearby: 5, user: 10, pin: 20, assignedDriver: 30 } as const;
 const DRIVER_UPDATE_THROTTLE_MS = 3000;
 const ZOOM_IDLE = 15.5;
 const ZOOM_SEARCHING = 16;
@@ -47,7 +46,6 @@ const ROUTE_COLOR = "#3C8F7C";
 const ROUTE_STROKE_WIDTH = 4;
 const ROUTE_SHADOW_WIDTH = 5.5;
 const ZOOM_DELTA = 0.012; // Rider home default zoom (match driver home-map level)
-const MAX_FIT_DISTANCE_KM = 150; // beyond this, center on pickup to avoid continental zoom
 const ABAKALIKI_REGION = {
   latitude: 6.3249,
   longitude: 8.1137,
@@ -201,16 +199,18 @@ export interface HomeMapProps {
   routeLoading?: boolean;
   etaLabel?: string | null;
   arriveByLabel?: string | null;
-  onRouteReady?: (coords: LatLng[]) => void;
+  /** Kept up to date with the uncovered part of the map, for frameMap(). */
+  visibleAreaRef: React.MutableRefObject<MapArea | null>;
   children?: React.ReactNode;
   pauseDriverUpdates?: boolean;
   /** Rider active-ride status from API (e.g. accepted, arrived) — used with Redux driverLiveLocation */
   riderActiveRideStatus?: string | null;
-  /**
-   * Extra top inset when a home overlay (e.g. scheduled booking card) covers the map.
-   * Applied on top of the base padding for the current mapState.
-   */
-  extraTopPadding?: number;
+  /** Height covered at the top (header, scheduled-booking card), so the camera frames below it. */
+  coveredTop?: number;
+  /** Height covered at the bottom of the map by buttons, so the camera frames above them. */
+  coveredBottom?: number;
+  /** Height of an open sheet, from the bottom of the screen. It also covers the tab bar, which the map does not reach. */
+  sheetHeight?: number;
   /**
    * When set, the parent frames the active ride (driver + pickup or dropoff).
    * Skip the pickup–dropoff autofit so it does not override that camera.
@@ -230,11 +230,13 @@ function HomeMapComponent({
   routeLoading,
   etaLabel,
   arriveByLabel,
-  onRouteReady,
   children,
   pauseDriverUpdates = false,
   riderActiveRideStatus = null,
-  extraTopPadding = 0,
+  coveredTop = 0,
+  coveredBottom = 0,
+  sheetHeight = 0,
+  visibleAreaRef,
   deferRouteFit = false,
   onMapGestureChange,
 }: HomeMapProps) {
@@ -313,11 +315,19 @@ function HomeMapComponent({
     return null;
   }, [userLocationProp?.heading, engineLocation.heading]);
 
+  const windowSize = useWindowDimensions();
+  const [mapSize, setMapSize] = useState({ width: windowSize.width, height: windowSize.height });
   const mapPadding = useMemo(() => {
-    const base = MAP_PADDING_BY_STATE[mapState] ?? MAP_PADDING_BY_STATE.idle;
-    if (!extraTopPadding || extraTopPadding <= 0) return base;
-    return { ...base, top: Math.max(base.top, extraTopPadding) };
-  }, [mapState, extraTopPadding]);
+    const top = Math.round(coveredTop);
+    const covered =
+      sheetHeight > 0 ? sheetHeight - (windowSize.height - mapSize.height) : coveredBottom;
+    const bottom = Math.min(covered, mapSize.height - top - MIN_VISIBLE_MAP_PX);
+    return { top, bottom: Math.max(0, Math.round(bottom)), left: 0, right: 0 };
+  }, [coveredTop, coveredBottom, sheetHeight, mapSize.height, windowSize.height]);
+  visibleAreaRef.current = {
+    width: mapSize.width,
+    height: mapSize.height - mapPadding.top - mapPadding.bottom,
+  };
   const legalLabelInsets = useMemo(
     () => LEGAL_LABEL_INSETS_BY_STATE[mapState] ?? LEGAL_LABEL_INSETS_BY_STATE.idle,
     [mapState]
@@ -372,12 +382,12 @@ function HomeMapComponent({
 
   // When a top overlay appears/disappears, nudge the camera so the user pin
   // stays in the clear (padded) region instead of under the card.
-  const prevExtraTopRef = useRef(0);
+  const prevCoveredTopRef = useRef(0);
   useEffect(() => {
     if (!mapReady || !mapRef?.current || !hasValidUser) return;
     if (hasPickup && hasDropoff) return;
-    if (prevExtraTopRef.current === extraTopPadding) return;
-    prevExtraTopRef.current = extraTopPadding;
+    if (prevCoveredTopRef.current === coveredTop) return;
+    prevCoveredTopRef.current = coveredTop;
     const map = mapRef.current as any;
     map.animateToRegion?.(
       {
@@ -389,7 +399,7 @@ function HomeMapComponent({
       350
     );
   }, [
-    extraTopPadding,
+    coveredTop,
     mapReady,
     mapRef,
     hasValidUser,
@@ -434,41 +444,18 @@ function HomeMapComponent({
       return;
     }
     if (userPanningRef.current) return;
-    if (!hasPickup || !hasDropoff || !mapRef?.current) {
+    if (!mapReady || !hasPickup || !hasDropoff || !mapRef?.current) {
       if (!hasPickup || !hasDropoff) routeFitKeyRef.current = "";
       return;
     }
-    const fittingCoords = [pickup!, dropoff!];
-    const p = pickup!;
-    const d = dropoff!;
-    // Use pin coordinates for fitting; route polyline data can be malformed.
-    const hasInvalidPin = fittingCoords.some(
-      (c) =>
-        Math.abs(c.latitude) < 0.01 && Math.abs(c.longitude) < 0.01
-    );
-    if (hasInvalidPin) {
-      routeFitKeyRef.current = "";
-      return;
-    }
-    const fitKey = `${routeKey}|${mapState}`;
+    const fitKey = `${routeKey}|${mapState}|${mapPadding.top}|${mapPadding.bottom}|${mapSize.width}x${mapSize.height}`;
     if (routeFitKeyRef.current === fitKey) return;
-    routeFitKeyRef.current = fitKey;
-    onRouteReady?.(routeCoords.length > 0 ? routeCoords : fittingCoords);
-    const map = mapRef.current as any;
-    const distanceKm = haversineKm(p, d);
-    if (distanceKm <= MAX_FIT_DISTANCE_KM && map.animateToRegion) {
-      map.animateToRegion(
-        {
-          latitude: (p.latitude + d.latitude) / 2,
-          longitude: (p.longitude + d.longitude) / 2,
-          latitudeDelta: Math.max(Math.abs(p.latitude - d.latitude) * 2.5, 0.015),
-          longitudeDelta: Math.max(Math.abs(p.longitude - d.longitude) * 2.5, 0.015),
-        },
-        600
-      );
-    } else if (map.animateToRegion) {
-      map.animateToRegion({ latitude: p.latitude, longitude: p.longitude, latitudeDelta: ZOOM_DELTA * 2, longitudeDelta: ZOOM_DELTA * 2 }, 400);
-    }
+    // A moment later, so the sheet height has settled and the map has its new padding.
+    const timer = setTimeout(() => {
+      if (userPanningRef.current) return;
+      if (frameMap(mapRef.current, pickup!, dropoff!, visibleAreaRef.current)) routeFitKeyRef.current = fitKey;
+    }, 120);
+    return () => clearTimeout(timer);
   }, [
     routeCoords.length,
     hasPickup,
@@ -478,15 +465,23 @@ function HomeMapComponent({
     dropoff?.latitude,
     dropoff?.longitude,
     mapRef,
-    onRouteReady,
+    mapReady,
     mapState,
+    mapPadding,
+    mapSize,
     routeKey,
     deferRouteFit,
     gestureEpoch,
   ]);
 
   return (
-    <View style={StyleSheet.absoluteFill}>
+    <View
+      style={StyleSheet.absoluteFill}
+      onLayout={(e) => {
+        const { width, height } = e.nativeEvent.layout;
+        setMapSize((prev) => (prev.width === width && prev.height === height ? prev : { width, height }));
+      }}
+    >
       <View style={StyleSheet.absoluteFillObject} renderToHardwareTextureAndroid>
         <MapView
           ref={mapRef}
@@ -521,46 +516,42 @@ function HomeMapComponent({
           latitude={userLocation.latitude}
           longitude={userLocation.longitude}
           heading={userHeading}
+          zIndex={MAP_LAYER.user}
         />
         {showLiveAssignedDriver ? (
           <LiveDriverMarker
             latitude={driverLiveLocation!.lat}
             longitude={driverLiveLocation!.lng}
-            heading={driverLiveLocation!.heading}
+            zIndex={MAP_LAYER.assignedDriver}
           />
         ) : null}
         {visibleDrivers.map((d) => (
           <DriverMarker
             key={d.id}
             driver={d}
+            zIndex={MAP_LAYER.nearby}
             coordinate={{ latitude: d.latitude, longitude: d.longitude }}
           />
         ))}
         {hasPickup && (
-          <PickupPulseMarker
+          <RoutePin
             coordinate={pickup!}
-            etaLabel={etaLabel ?? undefined}
+            color="#2E7D52"
+            label={etaLabel}
+            labelSide="above"
+            zIndex={MAP_LAYER.pin}
             cluster={false}
           />
         )}
         {hasDropoff && (
-          <Marker
+          <RoutePin
             coordinate={dropoff!}
-            anchor={{ x: 0.5, y: 0.5 }}
-            tracksViewChanges={false}
+            color="#e74c3c"
+            label={arriveByLabel}
+            labelColor="#5B21B6"
+            zIndex={MAP_LAYER.pin}
             cluster={false}
-          >
-            <View style={styles.dropoffWrap}>
-              <View style={[styles.pinDot, styles.pinDotDropoff]} />
-              {arriveByLabel ? (
-                <View style={styles.etaPillArrive}>
-                  <Text style={styles.etaPillTextArrive} numberOfLines={1}>
-                    {arriveByLabel}
-                  </Text>
-                </View>
-              ) : null}
-            </View>
-          </Marker>
+          />
         )}
         {hasRoute && (
           <>
@@ -613,46 +604,5 @@ function HomeMapComponent({
     </View>
   );
 }
-
-const styles = StyleSheet.create({
-  dropoffWrap: {
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  pinDot: {
-    width: 22,
-    height: 22,
-    borderRadius: 11,
-    borderWidth: 3,
-    borderColor: "#fff",
-    shadowColor: "#000",
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.3,
-    shadowRadius: 3,
-    elevation: 5,
-  },
-  pinDotDropoff: { backgroundColor: "#e74c3c" },
-  etaPillArrive: {
-    marginTop: 8,
-    paddingHorizontal: 18,
-    paddingVertical: 7,
-    borderRadius: 18,
-    backgroundColor: "#5B21B6",
-    minWidth: 148,
-    maxWidth: 200,
-    alignItems: "center",
-    shadowColor: "#000",
-    shadowOffset: { width: 0, height: 1 },
-    shadowOpacity: 0.25,
-    shadowRadius: 4,
-    elevation: 5,
-  },
-  etaPillTextArrive: {
-    fontSize: 12,
-    fontWeight: "700",
-    color: "#fff",
-    textAlign: "center",
-  },
-});
 
 export const HomeMap = memo(HomeMapComponent);

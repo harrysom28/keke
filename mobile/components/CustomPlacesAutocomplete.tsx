@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { TextInput, View, Text, ActivityIndicator, Keyboard, Platform, ScrollView } from 'react-native';
 import { TouchableOpacity } from 'react-native-gesture-handler';
 import { searchPlaces, searchPlacesWithLocation, getPlaceDetails, PlacePrediction } from '@/utils/placesApi';
+import { getErrorMessage } from '@/utils/errorHandler';
 import apiClient from '@/utils/apiClient';
 
 interface QuickPickPlace {
@@ -69,6 +70,10 @@ export default function CustomPlacesAutocomplete({
   const [query, setQuery] = useState(initialValue);
   const [predictions, setPredictions] = useState<PlacePrediction[]>([]);
   const [loading, setLoading] = useState(false);
+  /** Why the list is empty after a search, so the rider is not left looking at a blank sheet. */
+  const [notice, setNotice] = useState('');
+  /** Number of the latest search. Answers to earlier ones arrive late on slow networks: ignore them. */
+  const searchSeqRef = useRef(0);
   const [showResults, setShowResults] = useState(false);
   /** When true, list is hidden after user selected a place; reset on focus or typing so suggestions can show again */
   const [listClosedBySelection, setListClosedBySelection] = useState(false);
@@ -146,6 +151,8 @@ export default function CustomPlacesAutocomplete({
     if (debounceRef.current) {
       clearTimeout(debounceRef.current);
     }
+    searchSeqRef.current += 1;
+    setNotice('');
 
     // Debounce search (350ms — map-efficient, reduces API calls)
     if (query.length > 2) {
@@ -163,6 +170,7 @@ export default function CustomPlacesAutocomplete({
         handleSearch(query);
       }, 350);
     } else {
+      setLoading(false);
       setPredictions([]);
       setShowResults(false);
     }
@@ -181,8 +189,11 @@ export default function CustomPlacesAutocomplete({
       return;
     }
     
+    const seq = (searchSeqRef.current += 1);
+    const outdated = () => seq !== searchSeqRef.current;
     try {
       setLoading(true);
+      setNotice('');
       setShowResults(true);
       const hasLocation = typeof userLat === 'number' && typeof userLng === 'number' && !Number.isNaN(userLat) && !Number.isNaN(userLng);
       const sessionToken = useSessionToken ? sessionTokenRef.current ?? undefined : undefined;
@@ -197,6 +208,7 @@ export default function CustomPlacesAutocomplete({
         }
       }
       
+      if (outdated()) return;
       if (isSelectingPlaceRef.current) return; // User selected a place while this request was in flight
       setPredictions(results || []);
       
@@ -204,10 +216,13 @@ export default function CustomPlacesAutocomplete({
         setShowResults(true);
       } else {
         setShowResults(false);
+        setNotice(`No places found for "${input.trim()}". Try a nearby landmark or street.`);
       }
       
       rateLimitCooldownRef.current = 0;
     } catch (error: any) {
+      if (outdated()) return;
+      setNotice(getErrorMessage(error, 'Search is not working right now. Please try again.'));
       // Handle rate limit errors - set cooldown period
       if (error?.response?.status === 429) {
         const cooldownDuration = 5000; // 5 seconds cooldown
@@ -228,7 +243,7 @@ export default function CustomPlacesAutocomplete({
       }
       setPredictions([]);
     } finally {
-      setLoading(false);
+      if (!outdated()) setLoading(false);
     }
   };
 
@@ -241,6 +256,7 @@ export default function CustomPlacesAutocomplete({
     }
     setShowResults(false);
     setPredictions([]);
+    searchSeqRef.current += 1;
     setListClosedBySelection(true);
     if (Platform.OS === 'ios') {
       Keyboard.dismiss();
@@ -427,6 +443,12 @@ export default function CustomPlacesAutocomplete({
           </TouchableOpacity>
         )}
       </View>
+
+      {notice && !loading && !listClosedBySelection && query.length > 2 ? (
+        <Text style={{ fontSize: 13, lineHeight: 18, color: '#6b7280', paddingHorizontal: 4, paddingVertical: 10 }}>
+          {notice}
+        </Text>
+      ) : null}
 
       {showResults && !listClosedBySelection && (predictions.length > 0 || (query.length === 0 && quickPicks.length > 0)) && (
         <ScrollView

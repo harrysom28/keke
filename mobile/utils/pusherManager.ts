@@ -8,6 +8,20 @@
 
 import type { Pusher, PusherEvent } from "@pusher/pusher-websocket-react-native";
 
+/** Listener that receives every (raw) event on a channel. */
+const ALL_EVENTS = "*";
+const RETRY_MIN_MS = 5_000;
+const RETRY_MAX_MS = 60_000;
+
+/** What the native client currently has, so it can be brought in line with who is listening. */
+type ChannelState = {
+  subscribed: boolean;
+  confirmed: boolean;
+  syncing: boolean;
+  retryMs: number;
+  retryTimer: ReturnType<typeof setTimeout> | null;
+};
+
 type HandlerEntry = { channelName: string; eventName: string; callback: Function };
 
 function isPusherProtocolEvent(eventName: string | undefined): boolean {
@@ -33,8 +47,7 @@ class PusherManager {
   private subscriptions = new Map<string, HandlerEntry>();
   /** channel -> event -> callbacks */
   private channelHandlers = new Map<string, Map<string, Set<Function>>>();
-  /** one in-flight native subscribe per channel */
-  private channelBootstraps = new Map<string, Promise<void>>();
+  private channelStates = new Map<string, ChannelState>();
   private pusher: Pusher | null = null;
   private initialized = false;
   private nextSubId = 0;
@@ -78,47 +91,98 @@ class PusherManager {
 
   private dispatchEvent(channelName: string, event: PusherEvent) {
     if (isPusherProtocolEvent(event.eventName)) return;
-    const handlers = this.channelHandlers.get(channelName)?.get(event.eventName);
-    if (!handlers?.size) return;
-    const data = parseEventData(event.data);
-    handlers.forEach((fn) => {
+    const byEvent = this.channelHandlers.get(channelName);
+    const run = (fn: Function, arg: unknown) => {
       try {
-        fn(data);
+        fn(arg);
       } catch (e) {
         console.error(`[Pusher] handler error on ${channelName} ${event.eventName}:`, e);
       }
-    });
+    };
+    [...(byEvent?.get(ALL_EVENTS) ?? [])].forEach((fn) => run(fn, event));
+    const handlers = byEvent?.get(event.eventName);
+    if (!handlers?.size) return;
+    const data = parseEventData(event.data);
+    [...handlers].forEach((fn) => run(fn, data));
   }
 
-  private startChannelIfNeeded(channelName: string) {
-    if (!this.pusher || !this.initialized) return;
-    if (this.channelBootstraps.has(channelName)) return;
+  private stateOf(channelName: string): ChannelState {
+    let state = this.channelStates.get(channelName);
+    if (!state) {
+      state = { subscribed: false, confirmed: false, syncing: false, retryMs: RETRY_MIN_MS, retryTimer: null };
+      this.channelStates.set(channelName, state);
+    }
+    return state;
+  }
 
-    const boot = (async () => {
-      try {
-        await this.pusher!.subscribe({
-          channelName,
-          onSubscriptionSucceeded: () => {
-            if (__DEV__) {
-              console.log(`✅ Pusher subscribed: ${channelName}`);
-            }
-          },
-          onSubscriptionError: (_channel: string, message: string, type: string) => {
-            console.warn(`[Pusher] subscription error ${channelName}:`, message, type);
-          },
-          onEvent: (event: PusherEvent) => {
-            if (event.channelName !== channelName) return;
-            this.dispatchEvent(channelName, event);
-          },
-        });
-      } catch (err) {
-        console.error(`[Pusher] failed to subscribe ${channelName}:`, err);
-      } finally {
-        this.channelBootstraps.delete(channelName);
+  /**
+   * Subscribe or unsubscribe natively until it matches whether anyone is listening. One run at a
+   * time per channel, so a quick unmount/remount cannot leave a listener on a dead channel.
+   */
+  private async syncChannel(channelName: string): Promise<void> {
+    const pusher = this.pusher;
+    if (!pusher || !this.initialized) return;
+    const state = this.stateOf(channelName);
+    if (state.syncing) return;
+    state.syncing = true;
+    try {
+      while (this.channelHasAnyHandlers(channelName) !== state.subscribed) {
+        if (state.subscribed) {
+          state.subscribed = false;
+          state.confirmed = false;
+          await pusher
+            .unsubscribe({ channelName })
+            .catch((e) => console.warn(`[Pusher] unsubscribe ${channelName}:`, e));
+          continue;
+        }
+        state.subscribed = true;
+        try {
+          await pusher.subscribe({
+            channelName,
+            onSubscriptionSucceeded: () => {
+              state.confirmed = true;
+              state.retryMs = RETRY_MIN_MS;
+              if (__DEV__) console.log(`✅ Pusher subscribed: ${channelName}`);
+            },
+            onSubscriptionError: (_channel: string, message: string, type: string) => {
+              console.warn(`[Pusher] subscription error ${channelName}:`, message, type);
+              this.retryChannel(channelName, state);
+            },
+            onEvent: (event: PusherEvent) => {
+              if (event.channelName !== channelName) return;
+              this.dispatchEvent(channelName, event);
+            },
+          });
+        } catch (err) {
+          console.warn(`[Pusher] failed to subscribe ${channelName}:`, err);
+          this.retryChannel(channelName, state);
+          break;
+        }
       }
-    })();
+    } finally {
+      state.syncing = false;
+      if (!state.subscribed && !this.channelHasAnyHandlers(channelName)) {
+        if (state.retryTimer) clearTimeout(state.retryTimer);
+        if (this.channelStates.get(channelName) === state) this.channelStates.delete(channelName);
+      }
+    }
+  }
 
-    this.channelBootstraps.set(channelName, boot);
+  /** A refused subscription (often: no signal while authorising) is tried again, slower each time. */
+  private retryChannel(channelName: string, state: ChannelState) {
+    if (state.confirmed || state.retryTimer) return;
+    state.retryTimer = setTimeout(() => {
+      state.retryTimer = null;
+      if (state.confirmed || this.channelStates.get(channelName) !== state) return;
+      void this.pusher
+        ?.unsubscribe({ channelName })
+        .catch(() => {})
+        .then(() => {
+          state.subscribed = false;
+          return this.syncChannel(channelName);
+        });
+    }, state.retryMs);
+    state.retryMs = Math.min(state.retryMs * 2, RETRY_MAX_MS);
   }
 
   /**
@@ -129,7 +193,7 @@ class PusherManager {
     this.subscriptions.set(subId, { channelName, eventName, callback });
     const set = this.ensureHandlerMaps(channelName, eventName);
     set.add(callback);
-    this.startChannelIfNeeded(channelName);
+    void this.syncChannel(channelName);
     return subId;
   }
 
@@ -171,6 +235,11 @@ class PusherManager {
     };
   }
 
+  /** Listen to every event on a channel. The callback gets the raw event (name + undecoded data). */
+  subscribeAll(channelName: string, callback: (event: PusherEvent) => void): () => void {
+    return this.subscribe(channelName, ALL_EVENTS, callback);
+  }
+
   /**
    * Subscribe the same callback to multiple events in one logical registration.
    * Cleanup unsubscribes all events at once (single native channel teardown when empty).
@@ -209,11 +278,7 @@ class PusherManager {
       this.channelHandlers.delete(channelName);
     }
 
-    if (!this.channelHasAnyHandlers(channelName) && this.pusher) {
-      void this.pusher
-        .unsubscribe({ channelName })
-        .catch((e) => console.warn(`[Pusher] unsubscribe ${channelName}:`, e));
-    }
+    void this.syncChannel(channelName);
   }
 
   /**
@@ -232,25 +297,23 @@ class PusherManager {
   }
 
   unsubscribeAll() {
-    if (!this.initialized || !this.pusher) {
-      this.subscriptions.clear();
-      this.channelHandlers.clear();
-      this.channelBootstraps.clear();
-      return;
-    }
-
-    const channelNames = new Set<string>();
-    for (const sub of this.subscriptions.values()) {
-      channelNames.add(sub.channelName);
-    }
-
     this.subscriptions.clear();
     this.channelHandlers.clear();
-    this.channelBootstraps.clear();
+    [...this.channelStates.keys()].forEach((channelName) => void this.syncChannel(channelName));
+  }
 
-    channelNames.forEach((cn) => {
-      void this.pusher!.unsubscribe({ channelName: cn }).catch(() => {});
+  /** Call before closing the connection (sign-out). Listeners stay and resume in handleConnected(). */
+  releaseChannels() {
+    this.channelStates.forEach((state, channelName) => {
+      if (state.retryTimer) clearTimeout(state.retryTimer);
+      if (state.subscribed) void this.pusher?.unsubscribe({ channelName }).catch(() => {});
     });
+    this.channelStates.clear();
+  }
+
+  /** The native connection is up (again): subscribe every channel someone still listens to. */
+  handleConnected() {
+    [...this.channelHandlers.keys()].forEach((channelName) => void this.syncChannel(channelName));
   }
 
   getStats() {

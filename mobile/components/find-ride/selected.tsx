@@ -72,13 +72,13 @@ export const SelectedView = ({ back, action }: Props) => {
       </Pressable>
       <View style={tw`flex-row gap-x-4 mt-3`}>
         <View style={tw`flex-col items-center`}>
-          <Entypo name="location-pin" size={28} color="#F44336" />
+          <Entypo name="location-pin" size={28} color="#3C8F7C" />
           <View
             style={tw.style(
               `h-[53px] border-l-2 border-dashed border-[#C8C7CC]`
             )}
           />
-          <Entypo name="location-pin" size={28} color="black" />
+          <Entypo name="location-pin" size={28} color="#F44336" />
         </View>
 
         <View style={tw`flex-col gap-y-3.5 basis-[100%]`}>

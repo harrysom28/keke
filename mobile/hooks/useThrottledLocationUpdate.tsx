@@ -1,14 +1,13 @@
 /**
  * Throttled Location Update Hook
- * Debounces location updates to max once per 10 seconds to prevent rate limiting
+ * Sends at most one location update per interval (10 seconds by default) to prevent rate limiting
  */
 
 import { useRef, useCallback } from 'react';
 import apiClient from '@/utils/apiClient';
 
-const THROTTLE_MS = 10000; // 10 seconds
 
-export const useThrottledLocationUpdate = () => {
+export const useThrottledLocationUpdate = (minIntervalMs = 10_000) => {
   const lastUpdateRef = useRef<number>(0);
 
   const updateLocation = useCallback(async (location: {
@@ -17,7 +16,7 @@ export const useThrottledLocationUpdate = () => {
     long: number;
   }) => {
     const now = Date.now();
-    if (now - lastUpdateRef.current < THROTTLE_MS) {
+    if (now - lastUpdateRef.current < minIntervalMs) {
       console.log('⏭️ Skipping location update (throttled)');
       return;
     }
@@ -56,7 +55,7 @@ export const useThrottledLocationUpdate = () => {
         }
       }
     }
-  }, []);
+  }, [minIntervalMs]);
 
   return updateLocation;
 };

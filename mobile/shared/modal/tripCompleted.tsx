@@ -1,12 +1,14 @@
 import {
   ActivityIndicator,
+  BackHandler,
   Image,
   ImageBackground,
-  Modal,
+  ScrollView,
+  StyleSheet,
   Text,
+  TouchableOpacity,
   View,
 } from "react-native";
-import { TouchableOpacity } from "react-native-gesture-handler";
 
 import { AntDesign } from "@expo/vector-icons";
 import React, { memo, useEffect, useState } from "react";
@@ -34,6 +36,11 @@ interface Props {
 // driver to confirm collection.
 const IN_APP_PAYMENT_METHODS = ["wallet", "card", "stripe"];
 
+/**
+ * Render inside a <Portal>. A plain layer, not a native Modal: a Modal covered every toast, and on
+ * iPhone it stopped the rating window from opening at all. Plain touchables too: gesture-handler
+ * ones also react to taps on whatever is drawn over them.
+ */
 const TripCompletedModal = ({
   visible,
   view,
@@ -76,30 +83,36 @@ const TripCompletedModal = ({
       })
       .catch(() => setMilestoneMessage(null));
   }, [visible, isPassenger]);
+
+  // The driver has to deal with the payment first, so Android back must not leave the screen.
+  useEffect(() => {
+    if (!visible) return;
+    const sub = BackHandler.addEventListener("hardwareBackPress", () => true);
+    return () => sub.remove();
+  }, [visible]);
+
+  if (!visible) return null;
   return (
-    <Modal visible={visible} transparent style={tw`flex-1`}>
+    <View style={StyleSheet.absoluteFill}>
       <ImageBackground
         source={require("@/assets/images/map-bg.png")}
         style={tw`flex-1`}
       >
         <View
-          style={tw`flex-1 relative flex-col justify-center px-3.5 bg-[#1919194D]`}
+          style={tw`flex-1 bg-[#1919194D]`}
         >
-          <TouchableOpacity
-            onPress={onClose}
-            style={tw.style(`absolute top-0 right-0 z-50`, {
+          <ScrollView
+            bounces={false}
+            contentContainerStyle={{
+              flexGrow: 1,
+              justifyContent: "center",
+              paddingHorizontal: 14,
               paddingTop: insets.top + 12,
-              paddingRight: 12 + insets.right,
-            })}
-            activeOpacity={0.7}
+              paddingBottom: insets.bottom + 12,
+            }}
           >
-            <View style={tw`h-[36px] w-[36px] flex-col items-center justify-center bg-black rounded-full`}>
-              <AntDesign name="close" size={22} color="white" />
-            </View>
-          </TouchableOpacity>
-
           <View
-            style={tw`flex-col justify-center items-center p-7 gap-y-5 min-h-[514px] bg-white rounded-[12px]`}
+            style={tw`flex-col justify-center items-center self-center w-full max-w-[480px] p-7 gap-y-5 min-h-[514px] bg-white rounded-[12px]`}
           >
             <Image
               resizeMode="contain"
@@ -249,9 +262,23 @@ const TripCompletedModal = ({
               ) : null}
             </View>
           </View>
+          </ScrollView>
+
+          <TouchableOpacity
+            onPress={onClose}
+            style={tw.style(`absolute top-0 right-0 z-50`, {
+              paddingTop: insets.top + 12,
+              paddingRight: 12 + insets.right,
+            })}
+            activeOpacity={0.7}
+          >
+            <View style={tw`h-[36px] w-[36px] flex-col items-center justify-center bg-black rounded-full`}>
+              <AntDesign name="close" size={22} color="white" />
+            </View>
+          </TouchableOpacity>
         </View>
       </ImageBackground>
-    </Modal>
+    </View>
   );
 };
 

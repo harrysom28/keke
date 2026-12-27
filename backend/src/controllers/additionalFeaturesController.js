@@ -996,7 +996,18 @@ export const rebookRide = asyncHandler(async (req, res) => {
  */
 export const createReview = asyncHandler(async (req, res) => {
   const userId = req.user._id;
-  const { rideId, rating, review, tags } = req.body;
+  const { rating, review, tags } = req.body;
+  let { rideId } = req.body;
+  if (!rideId) {
+    // Installed rider apps rate straight after the trip without saying which one.
+    const latest = await Ride.findOne({
+      rider: userId,
+      status: 'completed',
+      driver: { $ne: null },
+      updatedAt: { $gt: new Date(Date.now() - 24 * 60 * 60 * 1000) },
+    }).sort({ updatedAt: -1 }).select('_id').lean();
+    rideId = latest?._id.toString();
+  }
 
   if (!rideId || !rating) {
     throw new ValidationError('Ride ID and rating are required');
@@ -1043,27 +1054,19 @@ export const createReview = asyncHandler(async (req, res) => {
     
     // Update driver rating
     if (ride.driver) {
-      const driver = await Driver.findById(ride.driver._id);
-      if (driver) {
-        // Recalculate average rating
-        const ratingStats = await Review.calculateAverageRating(driver._id, 'driver');
-        driver.rating = {
-          average: ratingStats.averageRating,
-          count: ratingStats.totalReviews,
-        };
-        await driver.save();
-      }
+      const ratingStats = await Review.calculateAverageRating(ride.driver._id, 'driver');
+      // Not driver.save(): an old profile with a missing field would fail validation here.
+      await Driver.updateOne(
+        { _id: ride.driver._id },
+        { $set: { 'rating.average': ratingStats.averageRating, 'rating.count': ratingStats.totalReviews } }
+      );
     }
   } else if (isDriver) {
     await reviewDoc.addDriverReview(rating, review);
     
     // Update rider rating
-    const riderUser = await User.findById(ride.rider._id);
-    if (riderUser) {
-      const ratingStats = await Review.calculateAverageRating(riderUser._id, 'passenger');
-      riderUser.rating = ratingStats.averageRating;
-      await riderUser.save();
-    }
+    const ratingStats = await Review.calculateAverageRating(ride.rider._id, 'passenger');
+    await User.updateOne({ _id: ride.rider._id }, { $set: { rating: ratingStats.averageRating } });
   }
 
   await reviewDoc.populate('rider', 'name phone profileImage');

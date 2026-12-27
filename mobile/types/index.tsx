@@ -25,6 +25,7 @@ export type TUser = {
 export type TBooking = {
   name: string;
   image: string;
+  driver_image?: string;
   username: string;
   booking_date: string;
   driver_id: string;

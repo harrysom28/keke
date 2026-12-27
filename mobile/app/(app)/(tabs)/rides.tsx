@@ -26,9 +26,10 @@ import { DriverBookingSheet } from "@/components/driver/bookingSheet";
 import type { BottomSheetMethods } from "@devvie/bottom-sheet";
 import logger from "@/utils/logger";
 import { ACTIVE_BOOKING } from "@/constants";
-import { formatBookingDate, formatBookingTime } from "@/lib/formatBookingDateTime";
+import { formatBookingDate, formatBookingTime, getLocalBookingDateAndTime } from "@/lib/formatBookingDateTime";
 import { safeShowMessage } from "@/utils/safeShowMessage";
 import { getErrorMessage } from "@/utils/errorHandler";
+import { isTemporaryFailure } from "@/utils/connectivity";
 import { useFocusRefresh } from "@/hooks/useFocusRefresh";
 
 type RideStatus = "pending" | "accepted" | "in_progress" | "completed" | "cancelled" | "scheduled" | "requested";
@@ -290,7 +291,7 @@ const inferRideStatus = (ride: any): RideStatus => {
     return "in_progress";
   }
 
-  if (rawStatus === "accepted") {
+  if (["accepted", "driver_en_route", "arrived"].includes(rawStatus)) {
     return "accepted";
   }
 
@@ -494,12 +495,27 @@ const RideListItem = memo(({ item, onRebook, onRideDetails }: { item: Ride; onRe
 
 RideListItem.displayName = "RideListItem";
 
+const LoadFailed = ({ message, onRetry }: { message: string; onRetry: () => void }) => (
+  <View style={tw`flex-1 justify-center items-center px-8 py-20`}>
+    <Text style={tw.style(`text-[16px] text-[#242E42] text-center mb-4`, { fontFamily: "RobotoMedium" })}>
+      {message}
+    </Text>
+    <TouchableOpacity
+      onPress={onRetry}
+      accessibilityRole="button"
+      style={tw`px-6 py-3 rounded-full bg-base-green`}
+    >
+      <Text style={tw.style(`text-[15px] text-white`, { fontFamily: "RobotoBold" })}>Try again</Text>
+    </TouchableOpacity>
+  </View>
+);
+
 // Booking List Item Component - For Bookings Tab
 const BookingListItem = memo(({ item, onView }: { item: Ride; onView: (ride: Ride) => void }) => {
   // Parse scheduled_at to get date and time
   const scheduledAt = item.scheduled_at ? new Date(item.scheduled_at) : null;
   const bookingDate = scheduledAt && !isNaN(scheduledAt.getTime())
-    ? scheduledAt.toISOString().split('T')[0]
+    ? getLocalBookingDateAndTime(scheduledAt).booking_date
     : undefined;
   const bookingTime = scheduledAt && !isNaN(scheduledAt.getTime())
     ? scheduledAt.toTimeString().split(' ')[0].substring(0, 5)
@@ -528,13 +544,13 @@ const BookingListItem = memo(({ item, onView }: { item: Ride; onView: (ride: Rid
       >
         {/* Left side: Pins and dotted line */}
         <View style={tw`flex-col items-center mr-4`}>
-          <Entypo name="location-pin" size={24} color="#F44336" />
+          <Entypo name="location-pin" size={24} color="#3C8F7C" />
           <View
             style={tw.style(
               `h-[40px] border-l-2 border-dashed border-[#C8C7CC]`
             )}
           />
-          <Entypo name="location-pin" size={24} color="#4CAF50" />
+          <Entypo name="location-pin" size={24} color="#F44336" />
         </View>
 
         {/* Right side: Content */}
@@ -894,6 +910,8 @@ const RidesScreen = () => {
   const [selectedBooking, setSelectedBooking] = useState<Record<string, unknown>>({});
   const [viewLoading, setViewLoading] = useState(false);
   const [refreshTrigger, setRefreshTrigger] = useState(0);
+  /** Set when the last load failed, so an empty list is not mistaken for "you have no rides". */
+  const [loadError, setLoadError] = useState("");
   const bookingSheetRef = useRef<BottomSheetMethods>(null);
   const lastFetchRef = useRef<number>(0);
 
@@ -1083,7 +1101,7 @@ const RidesScreen = () => {
                   const scheduledAt = booking.scheduled_at ? new Date(booking.scheduled_at) : null;
                   const bookingDate =
                     scheduledAt && !isNaN(scheduledAt.getTime())
-                      ? scheduledAt.toISOString().split("T")[0]
+                      ? getLocalBookingDateAndTime(scheduledAt).booking_date
                       : booking.booking_date || "";
                   const bookingTime =
                     scheduledAt && !isNaN(scheduledAt.getTime())
@@ -1101,13 +1119,13 @@ const RidesScreen = () => {
                     scheduledAt: booking.scheduled_at || booking.scheduledAt,
                     scheduled_at: booking.scheduled_at || booking.scheduledAt,
                     pickupLocation: {
-                      address: booking.pickup?.address || booking.pickup_location || booking.origin || "",
+                      address: booking.pickup?.address || booking.pickupLocation?.address || booking.pickup_location || booking.origin || "",
                       coordinates: booking.pickup?.location
                         ? [booking.pickup.location.longitude || 0, booking.pickup.location.latitude || 0]
                         : [0, 0],
                     },
                     dropoffLocation: {
-                      address: booking.dropoff?.address || booking.dropoff_location || booking.destination || "",
+                      address: booking.dropoff?.address || booking.dropoffLocation?.address || booking.dropoff_location || booking.destination || "",
                       coordinates: booking.dropoff?.location
                         ? [booking.dropoff.location.longitude || 0, booking.dropoff.location.latitude || 0]
                         : [0, 0],
@@ -1189,10 +1207,16 @@ const RidesScreen = () => {
 
             setPastRides(past);
             setUpcomingRides(upcoming);
+            setLoadError("");
           })
           .catch((err) => {
             const errorData = err?.response?.data || {};
             const errorMessage = errorData.message || err?.message || "Failed to fetch rides";
+
+            setLoadError(getErrorMessage(err, "Your rides could not be loaded."));
+
+            // Offline or the server is briefly down: keep the rides already on screen.
+            if (isTemporaryFailure(err)) return;
 
             // Handle rate limit errors gracefully
             if (errorMessage.includes("Too many requests") || err?.response?.status === 429) {
@@ -1245,13 +1269,13 @@ const RidesScreen = () => {
               scheduledAt: booking.scheduled_at || booking.scheduledAt,
               scheduled_at: booking.scheduled_at || booking.scheduledAt,
               pickupLocation: {
-                address: booking.pickup?.address || booking.pickup_location || booking.origin || "",
+                address: booking.pickup?.address || booking.pickupLocation?.address || booking.pickup_location || booking.origin || "",
                 coordinates: booking.pickup?.location
                   ? [booking.pickup.location.longitude || 0, booking.pickup.location.latitude || 0]
                   : [0, 0],
               },
               dropoffLocation: {
-                address: booking.dropoff?.address || booking.dropoff_location || booking.destination || "",
+                address: booking.dropoff?.address || booking.dropoffLocation?.address || booking.dropoff_location || booking.destination || "",
                 coordinates: booking.dropoff?.location
                   ? [booking.dropoff.location.longitude || 0, booking.dropoff.location.latitude || 0]
                   : [0, 0],
@@ -1300,8 +1324,9 @@ const RidesScreen = () => {
           });
         setPastRides(past);
         setUpcomingRides(upcoming);
+        setLoadError("");
       })
-      .catch(() => {})
+      .catch((err) => setLoadError(getErrorMessage(err, "Your rides could not be loaded.")))
       .finally(() => setLoading(false));
   }, [refreshTrigger, isFocused, token, apiConfig]);
 
@@ -1334,6 +1359,7 @@ const RidesScreen = () => {
     }
 
     if (pastRides.length === 0) {
+      if (loadError) return <LoadFailed message={loadError} onRetry={() => setRefreshTrigger((t) => t + 1)} />;
       return <EmptyPastRides />;
     }
 
@@ -1359,7 +1385,7 @@ const RidesScreen = () => {
         )}
       />
     );
-  }, [loading, pastRides.length, groupedPastRides]);
+  }, [loading, loadError, pastRides.length, groupedPastRides]);
 
   const handleViewBooking = useCallback((ride: Ride) => {
     const bookingId = ride.ride_id || ride._raw?.ride_id || ride._raw?._id;
@@ -1370,7 +1396,7 @@ const RidesScreen = () => {
     const raw = ride._raw || {};
     const scheduledAt = ride.scheduled_at ? new Date(ride.scheduled_at) : null;
     const bookingDate = scheduledAt && !isNaN(scheduledAt.getTime())
-      ? scheduledAt.toISOString().split("T")[0]
+      ? getLocalBookingDateAndTime(scheduledAt).booking_date
       : raw.booking_date || "";
     const bookingTime = scheduledAt && !isNaN(scheduledAt.getTime())
       ? scheduledAt.toTimeString().split(" ")[0].substring(0, 5)
@@ -1386,6 +1412,7 @@ const RidesScreen = () => {
       scheduled_at: ride.scheduled_at || raw.scheduled_at,
       fare,
       cost: fare,
+      rider_total: raw.rider_total ?? null,
       status: ride.status || raw.status || "scheduled",
       payment_method:
         (ride as any)?.payment_method ||
@@ -1475,6 +1502,7 @@ const RidesScreen = () => {
     }
 
     if (upcomingRides.length === 0) {
+      if (loadError) return <LoadFailed message={loadError} onRetry={() => setRefreshTrigger((t) => t + 1)} />;
       return <EmptyUpcomingRides onScheduleRide={handleScheduleRide} />;
     }
 
@@ -1491,7 +1519,7 @@ const RidesScreen = () => {
         renderItem={({ item }) => <BookingListItem item={item} onView={handleViewBooking} />}
       />
     );
-  }, [loading, upcomingRides, handleViewBooking, handleScheduleRide]);
+  }, [loading, loadError, upcomingRides, handleViewBooking, handleScheduleRide]);
 
   const topInset = Math.max(insets.top, StatusBar.currentHeight ?? 0, 44);
   return (

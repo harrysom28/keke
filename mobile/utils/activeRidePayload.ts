@@ -58,7 +58,12 @@ export function parseRideFreshnessTimestamp(
   return Number.isFinite(parsed) ? parsed : null;
 }
 
+/**
+ * An old request nobody accepted is leftover data. A trip with a driver never is: it can go hours
+ * without an update when a phone is offline, and only the server decides when it is over.
+ */
 export function isActiveRidePayloadStale(ride: Record<string, unknown>): boolean {
+  if (!["requested", "searching"].includes(getRideStatusLower(ride))) return false;
   const ts = parseRideFreshnessTimestamp(ride);
   if (ts == null) return false;
   return Date.now() - ts > STALE_ACTIVE_RIDE_MS;

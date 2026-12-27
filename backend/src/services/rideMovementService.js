@@ -6,6 +6,7 @@ import Ride from '../models/Ride.js';
 import Driver from '../models/Driver.js';
 import { calculateDistance } from '../utils/geolocation.js';
 import logger from '../utils/logger.js';
+import { pickupIsNear } from '../utils/scheduledRide.js';
 
 const APPROACH_THRESHOLD_MINUTES = 5;
 const NOT_APPROACHING_RATIO = 0.85;
@@ -21,10 +22,13 @@ function distanceToPickupMeters(ride, lat, lng) {
 }
 
 export async function updateDriverLocationForAcceptedRide(driverId, driverLocation) {
-  let ride = await Ride.findOne({
+  const rides = await Ride.find({
     driver: driverId,
     status: { $in: ['accepted', 'driver_en_route', 'in-progress'] },
+    ...pickupIsNear(),
   }).lean();
+  // The running trip first: a booking can fall due before it ends.
+  let ride = rides.find((r) => r.status === 'in-progress') || rides[0];
 
   if (!ride) return;
 

@@ -2,9 +2,10 @@ import AppStore from "@/store";
 import { setAppData } from "@/store/AppSlice";
 import apiClient from "@/utils/apiClient";
 import logger from "@/utils/logger";
+import { pusherManager } from "@/utils/pusherManager";
 import type { NotificationRequest } from "expo-notifications";
 import messaging from "@react-native-firebase/messaging";
-import { Pusher, PusherEvent } from "@pusher/pusher-websocket-react-native";
+import type { PusherEvent } from "@pusher/pusher-websocket-react-native";
 import { router } from "expo-router";
 import { Platform, Vibration } from "react-native";
 import { registerForPushNotifications } from "@/utils/registerPushToken";
@@ -64,7 +65,7 @@ let firebaseInitialized = false;
 let pusherChannelName: string | null = null;
 let registerFcmTokenInFlight: Promise<void> | null = null;
 
-const pusher = Pusher.getInstance();
+let stopListening: (() => void) | null = null;
 
 const parseActionPayload = (value: unknown) => {
   if (!value) {
@@ -241,6 +242,12 @@ const parsePusherNotificationPayload = (
   };
 };
 
+export const stopPusherListener = () => {
+  stopListening?.();
+  stopListening = null;
+  pusherChannelName = null;
+};
+
 export const initPusherListener = async (userId: string): Promise<void> => {
   if (!userId) {
     return;
@@ -251,28 +258,18 @@ export const initPusherListener = async (userId: string): Promise<void> => {
     return;
   }
 
-  if (pusherChannelName) {
-    try {
-      await pusher.unsubscribe({ channelName: pusherChannelName });
-    } catch {}
-  }
-
+  stopPusherListener();
   pusherChannelName = nextChannelName;
 
-  await pusher.subscribe({
-    channelName: nextChannelName,
-    onEvent: (event: PusherEvent) => {
-      if (event.eventName !== "notification") {
-        return;
-      }
+  // Through pusherManager, never pusher.subscribe(): the native library keeps one listener per
+  // channel, so a direct subscription here silenced the trip screens listening to the same channel.
+  stopListening = pusherManager.subscribeAll(nextChannelName, (event: PusherEvent) => {
+    if (event.eventName !== "notification") {
+      return;
+    }
 
-      const payload = parsePusherNotificationPayload(event);
-      if (!payload) {
-        return;
-      }
-
-      handle(payload);
-    },
+    const payload = parsePusherNotificationPayload(event);
+    if (payload) handle(payload);
   });
 };
 
@@ -555,6 +552,7 @@ const notificationManager = {
   registerInboxHandler,
   handle,
   initPusherListener,
+  stopPusherListener,
   initFirebaseListeners,
   mapFirebaseToPayload,
   mapExpoNotificationRequestToPayload,

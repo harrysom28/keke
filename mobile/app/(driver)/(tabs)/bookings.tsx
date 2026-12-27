@@ -26,7 +26,8 @@ import { BottomSheetMethods } from "@devvie/bottom-sheet";
 import { DriverBookingSheet } from "@/components/driver/bookingSheet";
 import EmptyData from "@/components/emptyData";
 import { MapArrowSvg } from "@/svg";
-import axios from "axios";
+import apiClient from "@/utils/apiClient";
+import { isTemporaryFailure } from "@/utils/connectivity";
 import { postAcceptScheduledBooking } from "@/utils/acceptScheduledBooking";
 import { getErrorMessage } from "@/utils/errorHandler";
 import { safeShowMessage } from "@/utils/safeShowMessage";
@@ -77,7 +78,8 @@ function ListItem({ item, onPress, onView, accepted }: Readonly<LProps>) {
               </Text>
             </View>
             <Text
-              style={tw.style(`text-[12px] text-[#B8B8B8]`, {
+              numberOfLines={1}
+              style={tw.style(`text-[12px] text-[#7A7A7A]`, {
                 fontFamily: "RobotoRegular",
               })}
             >
@@ -95,7 +97,8 @@ function ListItem({ item, onPress, onView, accepted }: Readonly<LProps>) {
               </Text>
             </View>
             <Text
-              style={tw.style(`text-[12px] text-[#B8B8B8]`, {
+              numberOfLines={1}
+              style={tw.style(`text-[12px] text-[#7A7A7A]`, {
                 fontFamily: "RobotoRegular",
               })}
             >
@@ -212,7 +215,7 @@ const Bookings = () => {
     }
 
     loading(true);
-    axios
+    apiClient
       .post(DRIVER_CANCEL_BOOKING, { booking_id: id, rideId: id }, apiConfig)
       .then(({ data }) => {
         safeShowMessage({
@@ -341,7 +344,7 @@ const Bookings = () => {
       setLoading(true);
       if (selected === Tab[0]) {
         // Available tab - get closest available booking
-        axios
+        apiClient
           .get(CLOSEST_BOOKING, apiConfig)
           .then(({ data }) => {
             console.log('Closest booking:', data?.data);
@@ -356,6 +359,12 @@ const Bookings = () => {
           .catch((err) => {
             console.log('Closest booking error:', err?.response?.data);
             const status = err?.response?.status || err?.status;
+
+            // Offline or the server is briefly down: keep the bookings already on screen.
+            if (isTemporaryFailure(err)) {
+              safeShowMessage({ type: "warning", message: getErrorMessage(err) });
+              return;
+            }
             
             // Silently handle 401 errors - token refresh should happen automatically via API client
             if (status === 401) {
@@ -381,7 +390,7 @@ const Bookings = () => {
           .finally(() => setLoading(false));
       } else {
         // Accepted tab - get accepted scheduled bookings
-        axios
+        apiClient
           .get(DRIVER_BOOKINGS + '?role=driver', apiConfig)
           .then(({ data }) => {
             console.log('Accepted bookings:', data?.data);
@@ -394,6 +403,12 @@ const Bookings = () => {
           .catch((err) => {
             console.log('Accepted bookings error:', err?.response?.data);
             const status = err?.response?.status || err?.status;
+
+            // Offline or the server is briefly down: keep the bookings already on screen.
+            if (isTemporaryFailure(err)) {
+              safeShowMessage({ type: "warning", message: getErrorMessage(err) });
+              return;
+            }
             
             // Silently handle 401 errors - token refresh should happen automatically via API client
             if (status === 401) {
@@ -441,7 +456,7 @@ const Bookings = () => {
       setViewLoading(false);
     } else {
       // Fallback: try to fetch from API if not found in current data
-      axios
+      apiClient
         .get(DRIVER_BOOKING_ID + id + "/booking", apiConfig)
         .then(({ data }) => {
           console.log(data?.data);

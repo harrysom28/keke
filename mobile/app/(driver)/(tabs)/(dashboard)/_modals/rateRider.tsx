@@ -4,12 +4,12 @@ import {
   ScrollView,
   Text,
   TextInput,
+  TouchableOpacity,
   View,
 } from "react-native";
-import { TouchableOpacity } from "react-native-gesture-handler";
 import React, { memo, useContext, useEffect, useState } from "react";
 
-import { AirbnbRating } from "react-native-ratings";
+import { StarRating } from "@/components/StarRating";
 import { AntDesign } from "@expo/vector-icons";
 import { AppContext } from "@/app/context";
 import { CREATE_REVIEW } from "@/constants";
@@ -88,15 +88,7 @@ const RateRiderModal = ({ visible, rideId, passengerName, onClose }: Props) => {
             </TouchableOpacity>
           </View>
 
-          <AirbnbRating
-            count={5}
-            showRating={false}
-            defaultRating={rating}
-            size={28}
-            selectedColor="#3C8F7C"
-            starContainerStyle={tw`flex-row items-center gap-x-3 mt-4 mb-3 self-center`}
-            onFinishRating={setRating}
-          />
+          <StarRating value={rating} onChange={setRating} style={tw`mt-4 mb-3`} />
           <Text style={tw.style(`text-center text-base text-[#2A2A2A] mb-1`, { fontFamily: "RobotoBold" })}>
             {RATING_LABELS[rating - 1]}
           </Text>

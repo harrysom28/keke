@@ -15,12 +15,13 @@ export function getLocalBookingDateAndTime(scheduledAt: string | Date | undefine
 }
 
 // Function to format the date
-export function formatBookingDate(dateString: string | undefined | null): string {
+export function formatBookingDate(dateString: string | undefined | null, monthStyle: "long" | "short" = "long"): string {
   if (!dateString || typeof dateString !== 'string') {
     return "Select Date";
   }
   
-  const date = new Date(dateString);
+  // A bare date must be read as local time, or it lands on the day before west of UTC.
+  const date = new Date(/^\d{4}-\d{2}-\d{2}$/.test(dateString) ? `${dateString}T00:00` : dateString);
   
   // Check if date is valid
   if (isNaN(date.getTime())) {
@@ -29,7 +30,7 @@ export function formatBookingDate(dateString: string | undefined | null): string
   
   const day = date.getDate();
   const daySuffix = getDaySuffix(day);
-  const month = date.toLocaleString("default", { month: "long" });
+  const month = date.toLocaleString("default", { month: monthStyle });
 
   return `${day}${daySuffix}, ${month}`;
 }

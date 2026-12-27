@@ -37,6 +37,7 @@ import {
   EscrowWalletError,
 } from '../services/escrowWalletService.js';
 import { assertPaymentMethodEnabled } from '../services/paymentMethodsService.js';
+import { riderTotalOf } from '../utils/riderTotal.js';
 import { resolvePromoCodeForRide, riderFareAfterDiscount } from '../services/promoCodeService.js';
 import SupportTicket from '../models/SupportTicket.js';
 import { logRideAudit } from '../services/rideAuditLogService.js';
@@ -532,16 +533,18 @@ export const getFareEstimatePreview = asyncHandler(async (req, res) => {
     throw new ValidationError('originLat, originLng, destLat, destLng must be valid numbers');
   }
 
+  // Not lean(): the fare at booking is worked out from a full document, whose schema defaults
+  // change the minimum fare. The preview must show what will be charged.
   let vehicleType = await VehicleType.findOne({
     isActive: true,
     $or: [
       { name: { $regex: /keke/i } },
       { displayName: { $regex: /keke/i } },
     ],
-  }).lean();
+  });
 
   if (!vehicleType?._id) {
-    vehicleType = await VehicleType.findOne({ isActive: true }).sort({ order: 1 }).lean();
+    vehicleType = await VehicleType.findOne({ isActive: true }).sort({ order: 1 });
   }
 
   if (!vehicleType?._id) {
@@ -620,7 +623,11 @@ export const getDriverActiveRide = asyncHandler(async (req, res) => {
     });
   }
 
-  const ride = await Ride.findActiveRideForDriver(driver._id);
+  let ride = await Ride.findActiveRideForDriver(driver._id);
+  if (!ride) {
+    const { resumeTimedOutTrip } = await import('../services/staleTripService.js');
+    if (await resumeTimedOutTrip(driver._id)) ride = await Ride.findActiveRideForDriver(driver._id);
+  }
 
   if (!ride) {
     return res.json({
@@ -1334,6 +1341,24 @@ export const getRideDetails = asyncHandler(async (req, res) => {
   });
 });
 
+const DRIVER_LIVE_STATUSES = ['accepted', 'driver_en_route', 'arrived', 'in-progress'];
+
+/**
+ * Where the driver was last heard from and how long ago, for the rider of a running trip.
+ * The age is worked out here so a wrong clock on the rider's phone cannot distort it.
+ */
+const lastDriverSignal = (ride) => {
+  const at = ride.driver?.currentLocation?.lastUpdated;
+  const [lng, lat] = ride.driver?.currentLocation?.coordinates ?? [];
+  if (!DRIVER_LIVE_STATUSES.includes(ride.status) || !at || !Number.isFinite(lat) || !Number.isFinite(lng)) {
+    return { signal_age_seconds: null, last_location: null };
+  }
+  return {
+    signal_age_seconds: Math.max(0, Math.round((Date.now() - new Date(at).getTime()) / 1000)),
+    last_location: { lat, lng },
+  };
+};
+
 /**
  * Format ride response for mobile app compatibility
  */
@@ -1366,6 +1391,7 @@ const formatRideResponse = async (ride) => {
       // Additional vehicle details for verification
       vehicle_make: ride.driver.vehicleDetails?.make || null,
       vehicle_model: ride.driver.vehicleDetails?.model || null,
+      ...lastDriverSignal(ride),
     } : null,
     vehicle_id: ride.vehicleType?._id?.toString() || ride.vehicleType?.toString(),
     status: clientStatus,
@@ -1387,6 +1413,7 @@ const formatRideResponse = async (ride) => {
       address: ride.dropoffLocation.address || '', // Always return address
     },
     cost: ride.fare.totalFare.toString(),
+    rider_total: riderTotalOf(ride),
     payment_type: ride.paymentMethod,
     payment_status: ride.paymentStatus,
     arrival_distance: ride.arrivalDistance?.toString() || null,
@@ -1612,6 +1639,7 @@ const formatDriverRideResponse = (ride) => {
       address: ride.dropoffLocation.address || '', // Always return address
     },
     cost: ride.fare.totalFare.toString(),
+    rider_total: riderTotalOf(ride),
     payment_type: ride.paymentMethod,
     payment_status: ride.paymentStatus,
     arrival_distance: ride.arrivalDistance?.toString() || null,

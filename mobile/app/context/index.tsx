@@ -18,6 +18,7 @@ import { showMessage } from "react-native-flash-message";
 import { safeShowMessage } from "@/utils/safeShowMessage";
 import { getErrorMessage } from "@/utils/errorHandler";
 import { usePublicConfig } from "@/hooks/usePublicConfig";
+import { useOnResume } from "@/hooks/useConnectivity";
 import { pusherManager } from "@/utils/pusherManager";
 import { clearRecentPlacesCache } from "@/utils/recentPlacesCache";
 import { persistor } from "@/store";
@@ -74,6 +75,7 @@ export default function GlobalContext({
   const pusher = Pusher.getInstance();
   const pusherInitializedRef = useRef(false);
   const [pusherReady, setPusherReady] = useState(false);
+  const [pusherAttempt, setPusherAttempt] = useState(0);
   const [roleLoaded, setRoleLoaded] = useState(false);
   /** Coalesce /auth/user/me: avoids blowing the global API IP limiter (driver map + home tab + location PATCH). */
   const getCurrentUserInFlightRef = useRef(false);
@@ -136,6 +138,7 @@ export default function GlobalContext({
           pusherManager.initialize(pusher);
           try {
             await pusher.connect();
+            pusherManager.handleConnected();
             setPusherReady(true);
           } catch (err: any) {
             // Suppress quota errors
@@ -143,6 +146,7 @@ export default function GlobalContext({
               const errorMsg = getErrorMessage(err, 'Pusher connect error');
               console.log("pusher-connect-error: ", errorMsg);
             }
+            pusherInitializedRef.current = false;
             setPusherReady(false);
           }
         })
@@ -161,6 +165,7 @@ export default function GlobalContext({
     return () => {
       if (pusherInitializedRef.current && !token) {
         setPusherReady(false);
+        pusherManager.releaseChannels();
         try {
           pusher.disconnect();
         } catch (err) {
@@ -169,7 +174,12 @@ export default function GlobalContext({
         pusherInitializedRef.current = false;
       }
     };
-  }, [token, publicConfig.pusher.key, publicConfig.pusher.cluster]); // Re-run if config changes
+  }, [token, publicConfig.pusher.key, publicConfig.pusher.cluster, pusherAttempt]); // Re-run if config changes
+
+  // Opened without a signal: realtime could not start, so try again once there is one.
+  useOnResume(() => {
+    if (token && !pusherInitializedRef.current) setPusherAttempt((n) => n + 1);
+  });
 
   // NOTE: Do not set `Content-Type: multipart/form-data` here. axios/RN
   // attach the correct multipart boundary automatically when the request
@@ -237,6 +247,7 @@ export default function GlobalContext({
   const clearCache = async () => {
     if (pusherInitializedRef.current) {
       setPusherReady(false);
+      pusherManager.releaseChannels();
       pusher.disconnect();
       pusherInitializedRef.current = false;
     }

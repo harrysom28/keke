@@ -8,6 +8,7 @@ import { updateRefreshToken, updateToken } from '@/store/AuthSlice';
 import { REFRESH_TOKEN } from '@/constants';
 import { getErrorMessage } from '@/utils/errorHandler';
 import { rememberInviteFromAuth } from '@/utils/inviteCache';
+import { reportFailure, reportResponse } from '@/utils/connectivity';
 
 /**
  * Configured Axios instance for API requests
@@ -162,6 +163,7 @@ apiClient.interceptors.request.use(
 // Response interceptor for error handling
 apiClient.interceptors.response.use(
   (response) => {
+    reportResponse();
     // Success response logging
     if (__DEV__) {
       const url = stripApiUrlForLog(response.config.url);
@@ -170,6 +172,7 @@ apiClient.interceptors.response.use(
     return response;
   },
   async (error) => {
+    reportFailure(error);
     const originalRequest = error.config;
     const status = error?.response?.status;
     const hasToken = AppStore.getState().Auth.token;
@@ -547,6 +550,7 @@ apiClient.interceptors.response.use(
     
     // Preserve important error properties
     (safeError as any).response = error.response;
+    (safeError as any).code = error?.code;
     (safeError as any).config = error.config;
     (safeError as any).status = error?.response?.status || error?.status;
     (safeError as any).isAuthError = error?.isAuthError || false;

@@ -18,12 +18,13 @@ const reviewSchema = new mongoose.Schema(
       ref: 'Driver',
       required: [true, 'Driver is required'],
     },
-    // Rider's review of driver
+    // Rider's review of driver. Not required: the record is created before either side has rated,
+    // and the driver may rate first. (Requiring it rejected every review.)
     riderRating: {
       type: Number,
-      required: [true, 'Rider rating is required'],
       min: 1,
       max: 5,
+      default: null,
     },
     riderReview: {
       type: String,
@@ -121,10 +122,10 @@ reviewSchema.methods.addDriverReview = async function (rating, review = null) {
   await this.save();
 };
 
-// Static method to calculate average rating for user
+// Average of the ratings a user has received: passengers are rated by drivers and the other way round.
 reviewSchema.statics.calculateAverageRating = async function (userId, role = 'passenger') {
   const field = role === 'passenger' ? 'rider' : 'driver';
-  const ratingField = role === 'passenger' ? 'riderRating' : 'driverRating';
+  const ratingField = role === 'passenger' ? 'driverRating' : 'riderRating';
 
   const result = await this.aggregate([
     {

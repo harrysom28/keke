@@ -36,7 +36,9 @@ import { AppContext } from "@/app/context";
 import DriverChatModal from "@/shared/modal/driverChat";
 import RequestChangeModal from "./new-ride/payChangeSheet";
 import { TDriverActiveRide } from "@/types";
-import axios from "axios";
+import apiClient from "@/utils/apiClient";
+import { isNoResponseError } from "@/utils/connectivity";
+import { useOnResume } from "@/hooks/useConnectivity";
 import { showMessage } from "react-native-flash-message";
 import * as Location from "expo-location";
 import { getApiErrorCode, getErrorMessage } from "@/utils/errorHandler";
@@ -85,7 +87,11 @@ const handleRideApiError = (err: unknown) => {
   });
 };
 
+/** The most of the screen the sheet may cover during a trip. */
+export const TRIP_SHEET_MAX_RATIO = 0.62;
+
 interface Props {
+  onSheetOpenChange?: (open: boolean) => void;
   bottomSheetRef: RefObject<BottomSheetMethods>;
   data: Partial<TDriverActiveRide>;
   getActiveRide: () => void;
@@ -137,10 +143,14 @@ const NewRide = ({
   offerDeadlineMs = null,
   onOfferExpired,
   onTripCompleted,
+  onSheetOpenChange,
 }: Props) => {
   const { apiConfig } = useContext(AppContext);
   const insets = useSafeAreaInsets();
-  const { sheetHeight, maxBodyHeight, onBodyLayout } = useDevvieSheetHeight();
+  const { sheetHeight, maxBodyHeight, onBodyLayout } = useDevvieSheetHeight(
+    // On a trip the driver needs the road: never cover more than about two thirds of the map.
+    data?.accepted_by_driver ? TRIP_SHEET_MAX_RATIO : undefined
+  );
   const footerBottomPad = insets.bottom + 12;
   const [loading, setLoading] = useState({
     accept: false,
@@ -228,8 +238,11 @@ const NewRide = ({
     bottomSheetRef?.current?.close();
   };
 
+  const [sheetOpen, setSheetOpen] = useState(false);
   useFocusEffect(
     useCallback(() => {
+      // Closed: let Android's back button do its normal job.
+      if (!sheetOpen) return;
       const backAction = () => {
         handleBack();
         return true;
@@ -243,7 +256,7 @@ const NewRide = ({
       return () => {
         backHandler.remove();
       };
-    }, [])
+    }, [sheetOpen])
   );
 
   useEffect(() => {
@@ -364,7 +377,7 @@ const NewRide = ({
     if (!guardRideId()) return;
     setLoading((prev) => ({ ...prev, accept: true }));
     const offerId = String((data as { offer_id?: string })?.offer_id || "").trim();
-    axios
+    apiClient
       .post(DRIVER_ACCEPT_RIDE, offerId ? { rideId, offerId } : { rideId }, apiConfig)
       .then(({ data }) => {
         onOfferResolved?.();
@@ -409,7 +422,7 @@ const NewRide = ({
   const RejectRide = () => {
     if (!guardRideId()) return;
     setLoading((prev) => ({ ...prev, reject: true }));
-    axios
+    apiClient
       .post(DRIVER_REJECT_RIDE, { rideId }, apiConfig)
       .then(({ data }) => {
         onOfferResolved?.();
@@ -430,7 +443,7 @@ const NewRide = ({
   const MarkPickupArrived = () => {
     if (!guardRideId()) return;
     setLoading((prev) => ({ ...prev, arrived: true }));
-    axios
+    apiClient
       .post(DRIVER_MARK_PICKUP_ARRIVED, { rideId }, apiConfig)
       .then(({ data }) => {
         getActiveRide();
@@ -462,7 +475,7 @@ const NewRide = ({
   const StartRide = () => {
     if (!guardRideId()) return;
     setLoading((prev) => ({ ...prev, start: true }));
-    axios
+    apiClient
       .post(DRIVER_START_RIDE, { rideId }, apiConfig)
       .then(({ data }) => {
         getActiveRide();
@@ -508,18 +521,46 @@ const NewRide = ({
     return undefined;
   };
 
-  const finishTripUi = (message?: string) => {
+  const tripSnapshot = () => ({
+    rideId,
+    cost: String(fareDisplay ?? ""),
+    paymentType: payment_type,
+    passengerName,
+  });
+  /** Trip we asked the server to end without hearing back. It may or may not have ended. */
+  const unansweredEndRef = useRef<ReturnType<typeof tripSnapshot> | null>(null);
+
+  const finishTripUi = (message?: string, snapshot = tripSnapshot()) => {
+    unansweredEndRef.current = null;
     setDropoffPrompt(null);
-    onTripCompleted?.({
-      rideId,
-      cost: String(fareDisplay ?? ""),
-      paymentType: payment_type,
-      passengerName,
-    });
+    onTripCompleted?.(snapshot);
     handleBack();
     if (message) showMessage({ type: "success", message });
     getActiveRide();
   };
+
+  // Signal is back: find out whether that request went through, so the driver still gets the
+  // payment step if it did and a clear instruction if it did not.
+  useOnResume(() => {
+    const ended = unansweredEndRef.current;
+    if (!ended) return;
+    apiClient
+      .get(`rides/${ended.rideId}`)
+      .then(({ data: res }) => {
+        const status = String(res?.data?.ride?.status ?? res?.data?.status ?? "").toLowerCase();
+        if (status === "completed") {
+          finishTripUi("Trip completed", ended);
+          return;
+        }
+        unansweredEndRef.current = null;
+        showMessage({
+          type: "warning",
+          message: "You're back online. This trip has not ended yet: tap Complete trip again.",
+          duration: 6000,
+        });
+      })
+      .catch(() => {});
+  });
 
   const CompleteRide = (reason?: DropoffReasonKey) => {
     if (!guardRideId()) return;
@@ -527,7 +568,7 @@ const NewRide = ({
     if (reason) setDropoffBusy(true);
     getEndTripFix()
       .then((location) =>
-        axios.post(
+        apiClient.post(
           DRIVER_COMPLETE_RIDE,
           {
             rideId,
@@ -557,6 +598,15 @@ const NewRide = ({
           setDropoffPrompt({ kind: "too_far", distance, waiting: false });
           return;
         }
+        if (isNoResponseError(err)) {
+          unansweredEndRef.current = tripSnapshot();
+          showMessage({
+            type: "warning",
+            message: "No connection, so the trip may not have ended. We'll check when you're back online.",
+            duration: 6000,
+          });
+          return;
+        }
         handleRideApiError(err);
       })
       .finally(() => {
@@ -570,7 +620,7 @@ const NewRide = ({
     setDropoffBusy(true);
     try {
       const location = await getEndTripFix();
-      await axios.post(
+      await apiClient.post(
         DRIVER_REQUEST_DROPOFF_CONFIRM,
         { rideId, ...(location ? { location } : {}) },
         apiConfig
@@ -614,7 +664,7 @@ const NewRide = ({
   const PayChange = (amount: string) => {
     if (!guardRideId()) return;
     setLoading((prev) => ({ ...prev, change: true }));
-    axios
+    apiClient
       .post(DRIVER_PAY_CHANGE, { rideId, amount }, apiConfig)
       .then(({ data }) => {
         showMessage({ type: "success", message: data?.message });
@@ -639,6 +689,14 @@ const NewRide = ({
       disableKeyboardHandling={false}
       disableBodyPanning={true}
       closeOnDragDown={true}
+      onOpen={() => {
+        setSheetOpen(true);
+        onSheetOpenChange?.(true);
+      }}
+      onClose={() => {
+        setSheetOpen(false);
+        onSheetOpenChange?.(false);
+      }}
       style={tw.style(`px-6 py-2 rounded-t-[40px]`, {
         backgroundColor: "#fff",
         zIndex: 999,

@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef } from "react";
 import {
   Animated,
   Modal,
+  Platform,
   Pressable,
   StyleSheet,
   Text,
@@ -69,13 +70,7 @@ export default function NotificationAlert({
     return null;
   }
 
-  return (
-    <Modal
-      transparent
-      visible={visible}
-      animationType="none"
-      onRequestClose={onDismiss}
-    >
+  const content = (
       <Pressable
         style={styles.modalContainer}
         onPress={isCritical ? onDismiss : undefined}
@@ -144,11 +139,31 @@ export default function NotificationAlert({
           </View>
         </Animated.View>
       </Pressable>
+  );
+
+  // iOS shows one native modal at a time and drops any other opened meanwhile. As a Modal, this
+  // pop-up ("Collect ₦850 cash") kept the driver's trip summary from ever appearing.
+  if (Platform.OS === "ios") {
+    return visible ? <View style={styles.iosOverlay}>{content}</View> : null;
+  }
+
+  return (
+    <Modal
+      transparent
+      visible={visible}
+      animationType="none"
+      onRequestClose={onDismiss}
+    >
+      {content}
     </Modal>
   );
 }
 
 const styles = StyleSheet.create({
+  iosOverlay: {
+    ...StyleSheet.absoluteFillObject,
+    zIndex: 10000,
+  },
   modalContainer: {
     flex: 1,
     justifyContent: "flex-end",

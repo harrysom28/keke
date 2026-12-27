@@ -233,7 +233,7 @@ function DriverHeader({
   onSOS: () => void;
   avatarUrl?: string;
   name: string;
-  rating: number;
+  rating: number | null;
   vehicleLine: string;
   statusText: string;
 }) {
@@ -267,7 +267,7 @@ function DriverHeader({
                 {name}
               </Text>
               <View style={styles.driverSubRow}>
-                <Text style={styles.ratingText}>⭐ {rating.toFixed(1)}</Text>
+                {rating ? <Text style={styles.ratingText}>⭐ {rating.toFixed(1)}</Text> : null}
                 <Text style={styles.vehicleText} numberOfLines={1}>
                   {vehicleLine}
                 </Text>
@@ -677,7 +677,7 @@ function DriverChatModalContent({ visible, onClose, data }: Readonly<Props>) {
 
   const counterpartImage = (isDriverView ? undefined : rideDetails?.driver?.image) || data?.image;
 
-  const driverRating = typeof data?.rating === "number" ? data.rating : 4.8;
+  const driverRating = typeof data?.rating === "number" ? data.rating : null;
   const vehicleLabel = rideDetails?.driver?.vehicle_name || data?.vehicle || "Vehicle";
   const plateLabel = rideDetails?.driver?.vehicle_plate || data?.plate || "—";
   const statusText = "Arriving soon";

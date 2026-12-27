@@ -3,10 +3,9 @@ import Ride from '../models/Ride.js';
 import User from '../models/User.js';
 import Driver from '../models/Driver.js';
 import logger from '../utils/logger.js';
-import { createNotification } from './notificationService.js';
 
 /**
- * Request rating/review from rider after ride completion
+ * Open the review record for a completed ride
  */
 export const requestRiderReview = async (ride) => {
   try {
@@ -33,36 +32,11 @@ export const requestRiderReview = async (ride) => {
       });
     }
 
-    // Get rider details
-    const rider = await User.findById(ride.rider);
-    if (!rider) {
-      throw new Error('Rider not found');
-    }
-
-    // Send notification to rider requesting review
-    try {
-      await createNotification(
-        rider,
-        'ride_completed',
-        'Rate Your Ride',
-        'How was your ride? Please rate your driver and share your experience.',
-        {
-          rideId: ride._id.toString(),
-          reviewId: review._id.toString(),
-          type: 'review_request',
-        },
-        ride._id
-      );
-      logger.info(`Review request notification sent to rider ${ride.rider} for ride ${ride._id}`);
-    } catch (error) {
-      logger.error(`Failed to send review request notification: ${error.message}`);
-      // Don't throw - notification failure shouldn't block review creation
-    }
-
+    // No push of its own: it would land on top of "Ride completed", and the app's trip summary already offers the rating.
     return {
       success: true,
       review,
-      message: 'Review request sent to rider',
+      message: 'Review ready for the rider',
     };
   } catch (error) {
     logger.error(`Failed to request rider review for ride ${ride._id}: ${error.message}`);

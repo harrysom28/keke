@@ -2196,8 +2196,8 @@ export const rejectRide = asyncHandler(async (req, res) => {
     });
     await ride.save();
 
-    const { restoreDriverAvailabilityAfterTrip } = await import('../services/driverAvailabilityService.js');
-    await restoreDriverAvailabilityAfterTrip(driver);
+    const { releaseDriverFromBooking } = await import('../services/driverAvailabilityService.js');
+    await releaseDriverFromBooking(driver._id, ride);
 
     await ride.populate('rider', 'name phone profileImage rating deviceToken');
     await ride.populate('vehicleType');

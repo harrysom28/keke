@@ -66,3 +66,28 @@ test('arrive, start and end all work without a saved position, and the server st
   assert.ok(started.status < 500, JSON.stringify(started.body));
   ok(await end(driver, r));
 });
+
+test('driver and rider can each rate the other, in either order', async () => {
+  const [rider, driver] = [await h.makeUser(), await h.makeDriver()];
+  const r = await trip(rider, driver);
+  ok(await end(driver, r));
+  const rate = (as, rating) =>
+    h.api('POST', '/api/user/review/create', { as, body: { rideId: String(r._id), rating, review: 'Fine' } });
+  assert.equal((await rate(driver, 2)).status, 201);
+  assert.equal((await rate(rider, 5)).status, 201);
+  // Each side carries the score it received, not the one it gave.
+  const savedDriver = await h.models.Driver.findById(driver.driverId).lean();
+  assert.deepEqual([savedDriver.rating.average, savedDriver.rating.count], [5, 1]);
+  assert.equal((await h.models.User.findById(rider.id).lean()).rating, 2);
+});
+
+test('installed rider apps, which do not say which trip they rate, rate their latest one', async () => {
+  const [rider, driver, stranger] = [await h.makeUser(), await h.makeDriver(), await h.makeUser()];
+  const r = await trip(rider, driver);
+  ok(await end(driver, r));
+  const rate = (as) => h.api('POST', '/api/user/review/create', { as, body: { rating: 4, review: 'Great', tip: '0' } });
+  const done = await rate(rider);
+  assert.equal(done.status, 201, JSON.stringify(done.body));
+  assert.equal(done.body.data.review.ride_id, String(r._id));
+  assert.equal((await rate(stranger)).status, 400);
+});
