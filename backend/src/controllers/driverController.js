@@ -1891,9 +1891,9 @@ export const acceptRide = asyncHandler(async (req, res) => {
     logger.error(`Ride accepted notification failed: ${err.message}`);
   }
 
-  // Make driver unavailable temporarily
+  // Make driver unavailable temporarily. The ride is already theirs, so (as in startRide) no whole-profile save().
   driver.isAvailable = false;
-  await driver.save();
+  await Driver.updateOne({ _id: driver._id }, { $set: { isAvailable: false } });
 
   await driver.populate('user', 'name phone profileImage rating');
   await ride.populate({
@@ -2646,8 +2646,9 @@ export const startRide = asyncHandler(async (req, res) => {
 
   await ride.save();
 
+  // The ride has started: an incomplete driver profile must not turn that into an error (save() validates all of it).
   driver.isAvailable = false;
-  await driver.save();
+  await Driver.updateOne({ _id: driver._id }, { $set: { isAvailable: false } });
   await ride.populate('rider', 'name phone profileImage rating deviceToken');
   await ride.populate('vehicleType');
 
@@ -2719,9 +2720,46 @@ export const completeRide = asyncHandler(async (req, res) => {
     throw new ValidationError('You are not assigned to this ride');
   }
 
+  const respondCompleted = async (completedRide) => {
+    const s = await getSettings();
+    res.json({
+      status: 'success',
+      message: 'Ride completed successfully',
+      data: {
+        ride: formatRideForDriver(completedRide),
+        fareBreakdown: {
+          baseFare: completedRide.fare?.totalFare ?? 0,
+          serviceCharge: s?.fees?.riderServiceCharge ?? 100,
+          total: (completedRide.fare?.totalFare ?? 0) + (s?.fees?.riderServiceCharge ?? 100),
+        },
+      },
+    });
+  };
+  const findCompletedRide = () =>
+    Ride.findOne({ _id: ride._id, status: 'completed' })
+      .populate('rider', 'name phone profileImage rating')
+      .populate('vehicleType');
+
+  // Already ended (lost reply, double tap, rider confirmed first): that is what the driver asked for, so say so.
+  // An error here left the driver stuck on a finished trip. Nothing is charged or sent again.
+  if (ride.status === 'completed') {
+    return respondCompleted(await findCompletedRide());
+  }
+
   if (ride.status !== 'in-progress') {
     throw new ValidationError('Ride is not in progress');
   }
+
+  // Of two simultaneous requests one completes the trip; the other gets the same answer.
+  const finalize = async (options) => {
+    try {
+      return { ...(await finalizeDriverCompletion(ride, driver, options)), won: true };
+    } catch (err) {
+      const done = err instanceof ValidationError ? await findCompletedRide() : null;
+      if (!done) throw err;
+      return { ride: done, won: false };
+    }
+  };
 
   let completedRide;
 
@@ -2736,7 +2774,7 @@ export const completeRide = asyncHandler(async (req, res) => {
         `You are ${distanceKm}km from the destination. Please get closer before ending the trip.`
       );
     }
-    ({ ride: completedRide } = await finalizeDriverCompletion(ride, driver, {
+    ({ ride: completedRide } = await finalize({
       completedBy: 'driver',
       proximity: {
         fields: {
@@ -2773,30 +2811,15 @@ export const completeRide = asyncHandler(async (req, res) => {
     const proximity = proximityFieldsForCompletion(measure, { reason: measure.tier === 'reason' ? reason : null });
     // ── End proximity check ──────────────────────────────────────────────────
 
-    ({ ride: completedRide } = await finalizeDriverCompletion(ride, driver, {
-      completedBy: 'driver',
-      proximity,
-    }));
+    const result = await finalize({ completedBy: 'driver', proximity });
+    completedRide = result.ride;
 
-    if (measure.tier === 'reason') {
+    if (result.won && measure.tier === 'reason') {
       await notifyRiderDropoffReview(completedRide, measure.distanceMeters);
     }
   }
 
-  const s = await getSettings();
-
-  res.json({
-    status: 'success',
-    message: 'Ride completed successfully',
-    data: {
-      ride: formatRideForDriver(completedRide),
-      fareBreakdown: {
-        baseFare: completedRide.fare?.totalFare ?? 0,
-        serviceCharge: s?.fees?.riderServiceCharge ?? 100,
-        total: (completedRide.fare?.totalFare ?? 0) + (s?.fees?.riderServiceCharge ?? 100),
-      },
-    },
-  });
+  await respondCompleted(completedRide);
 });
 
 /**
@@ -3204,7 +3227,7 @@ const formatDriverResponse = (driver) => {
     cancellation_rate: driver.cancellationRate,
     bank_account: driver.bankAccount || null,
     insurance: driver.insurance || null,
-    current_location: driver.currentLocation ? {
+    current_location: driver.currentLocation?.coordinates?.length === 2 ? {
       latitude: driver.currentLocation.coordinates[1],
       longitude: driver.currentLocation.coordinates[0],
       address: driver.currentLocation.address,

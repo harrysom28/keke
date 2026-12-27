@@ -138,7 +138,7 @@ class PusherService {
    * Emit driver location update to rider via Pusher
    */
   emitDriverLocationUpdate(ride, driver, eta = null, distance = null) {
-    if (!this.pusher || !driver.currentLocation) {
+    if (!this.pusher || driver.currentLocation?.coordinates?.length !== 2) {
       return;
     }
 

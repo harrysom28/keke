@@ -1439,7 +1439,7 @@ export const getDriverLocation = asyncHandler(async (req, res) => {
   }
 
   const driver = ride.driver;
-  if (!driver || !driver.currentLocation) {
+  if (driver?.currentLocation?.coordinates?.length !== 2) {
     return res.json({
       status: 'success',
       data: {

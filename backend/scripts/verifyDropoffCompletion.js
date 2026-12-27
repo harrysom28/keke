@@ -316,7 +316,7 @@ console.log('\nC. Tier 3: the rider must confirm');
   const again = await riderAnswer(rider, ride, true);
   check(!again.error && again.body?.data?.noop === true, 'second confirm is a no-op'); eq(await payments(ride), 1, 'still paid once');
   const late = await endTrip(driver, ride, { location: fix(5000) });
-  check(!!late.error, 'driver tapping End Trip afterwards is refused'); eq(await payments(ride), 1, 'still paid once');
+  check(!late.error && late.status === 200, 'driver tapping End Trip afterwards is told it ended'); eq(await payments(ride), 1, 'still paid once');
 
   // two simultaneous confirmations complete once
   const driverP = await makeDriver({ at: 4000 }); const rideP = await makeTrip(rider, driverP);
@@ -470,7 +470,8 @@ console.log('\nG. Refactor regressions: settlement and atomicity');
   const wr2 = await makeRider(); await creditRiderBalance(wr2._id, 1000, { type: 'topup' });
   const d3 = await makeDriver({ at: 50 }); const dbl = await makeHeldWalletTrip(wr2, d3);
   const [x, y] = await Promise.all([endTrip(d3, dbl, { location: fix(50) }), endTrip(d3, dbl, { location: fix(50) })]);
-  eq([x, y].filter((q) => !q.error && q.status === 200).length, 1, 'double tap: exactly one succeeds'); eq([x, y].filter((q) => !!q.error).length, 1, 'double tap: the other is refused');
+  eq([x, y].filter((q) => !q.error && q.status === 200).length, 2, 'double tap: both are told the trip ended');
+  eq((await reload(dbl)).statusHistory.filter((h) => h.status === 'completed').length, 1, 'double tap: completed once');
   eq(await payments(dbl), 1, 'double tap: one Payment row'); eq((await walletState(wr2._id)).held, 0, 'double tap: hold released once');
   const dc = await DriverWallet.findOne({ driverId: d3._id }).lean();
   check(!!dc && (dc.pendingBalance + dc.availableBalance) > 0 && (dc.pendingBalance + dc.availableBalance) === (driverCredit.pendingBalance + driverCredit.availableBalance), 'double tap: driver credited once (same as the single-tap ride)');
@@ -478,7 +479,8 @@ console.log('\nG. Refactor regressions: settlement and atomicity');
   // not your ride / not in progress still refused
   const other = await makeDriver({ at: 50 });
   check(!!(await endTrip(other, (await makeTrip(rider, driver)), { location: fix(50) })).error, 'another driver cannot end the ride');
-  check(!!(await endTrip(driver, cash, { location: fix(50) })).error, 'ending an already completed ride is refused');
+  const repeat = await endTrip(driver, cash, { location: fix(50) });
+  check(!repeat.error && repeat.status === 200, 'ending an already completed ride again succeeds'); eq(await payments(cash), 1, '... and pays nothing twice');
 }
 
 console.log('\nH. Old app builds (no dropoff_flow) keep the old rules; dropoff_flow: 2 gets the new ones');
@@ -554,7 +556,7 @@ console.log('\nH. Old app builds (no dropoff_flow) keep the old rules; dropoff_f
   const wr = await makeRider(); await creditRiderBalance(wr._id, 1000, { type: 'topup' });
   const dw = await makeDriver({ at: 50 }); const wride = await makeHeldWalletTrip(wr, dw);
   const [x1, x2] = await Promise.all([endTripOld(dw, wride), endTripOld(dw, wride)]);
-  eq([x1, x2].filter((q) => !q.error && q.status === 200).length, 1, 'old: double tap completes once');
+  eq([x1, x2].filter((q) => !q.error && q.status === 200).length, 2, 'old: double tap, both told it ended');
   eq(await payments(wride), 1, 'old: wallet ride paid once'); eq((await walletState(wr._id)).held, 0, 'old: escrow released');
 }
 
