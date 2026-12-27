@@ -24,7 +24,7 @@ import * as authController from '../controllers/authController.js';
 import { protect, restrictTo } from '../middleware/auth.js';
 import { validationRules, validate } from '../middleware/validation.js';
 import { limiters } from '../middleware/rateLimiter.js';
-import { getRedisClient } from '../config/redis.js';
+import { getRedisClient, withRedisTimeout } from '../config/redis.js';
 import { handlePaystackWebhook } from '../controllers/paystackWebhookController.js';
 import { getPublicPaymentMethodsConfig } from '../services/paymentMethodsService.js';
 
@@ -39,8 +39,8 @@ router.get('/health', async (req, res) => {
   let redisStatus = 'unavailable';
   try {
     const redisClient = getRedisClient();
-    if (redisClient?.isOpen) {
-      await redisClient.ping();
+    if (redisClient?.isReady) {
+      await withRedisTimeout(redisClient.ping());
       redisStatus = 'ok';
     }
   } catch {

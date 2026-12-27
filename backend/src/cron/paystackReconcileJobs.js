@@ -6,6 +6,7 @@
  */
 import cron from 'node-cron';
 import logger from '../utils/logger.js';
+import { runExclusive } from '../services/jobLease.js';
 import { reconcilePaystackFunding } from '../services/paystackReconcileService.js';
 
 if (process.env.PAYSTACK_RECONCILE_ENABLED === 'false' || !process.env.PAYSTACK_SECRET_KEY) {
@@ -26,8 +27,8 @@ if (process.env.PAYSTACK_RECONCILE_ENABLED === 'false' || !process.env.PAYSTACK_
       running = false;
     }
   };
-  cron.schedule('*/10 * * * *', run(2));
-  cron.schedule('30 3 * * *', run(14));
+  cron.schedule('*/10 * * * *', () => runExclusive('paystack-reconcile', 9 * 60_000, run(2)));
+  cron.schedule('30 3 * * *', () => runExclusive('paystack-reconcile-deep', 60 * 60_000, run(14)));
   setTimeout(run(2), 60_000);
   logger.info('✅ Paystack reconcile cron registered (every 10 min, daily deep check)');
 }

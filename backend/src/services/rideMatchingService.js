@@ -38,7 +38,8 @@ class RideMatchingService {
         pickupLat,
         pickupLng,
         radiusKm,
-        rideVehicleTypeId
+        rideVehicleTypeId,
+        excludeDriverIds
       );
 
       if (nearbyDrivers.length === 0) {
@@ -176,7 +177,8 @@ class RideMatchingService {
         pickupLat,
         pickupLng,
         await getSearchRadiusKm({ phase: 'assign' }),
-        rideVehicleTypeId
+        rideVehicleTypeId,
+        [excludedDriverId, ...(ride.notifiedDriverIds || [])].filter(Boolean)
       );
 
       logger.info(`Found ${nearbyDrivers.length} nearby available drivers for alternative search`);

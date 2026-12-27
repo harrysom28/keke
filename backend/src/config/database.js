@@ -1,7 +1,8 @@
 import mongoose from 'mongoose';
 import logger from '../utils/logger.js';
 
-const maxPoolSize = parseInt(process.env.MONGO_POOL_SIZE || '10', 10);
+// Each request makes several queries. With a remote database 10 connections run out long before the CPU does.
+const maxPoolSize = parseInt(process.env.MONGO_POOL_SIZE || '50', 10);
 const minPoolSize = parseInt(process.env.MONGO_MIN_POOL_SIZE || '2', 10);
 
 function attachPoolMonitoring() {

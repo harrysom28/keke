@@ -718,31 +718,56 @@ export const updateLocation = asyncHandler(async (req, res) => {
     throw new ValidationError('Latitude and longitude are required');
   }
 
-  const user = await User.findById(userId);
-  if (!user) {
-    throw new NotFoundError('User');
-  }
+  // This is the busiest endpoint (every online driver, every few seconds), so keep its database work small.
+  const user = req.user;
 
-  // Update driver location if user is a driver
-  if (user.role === 'driver') {
-    const driver = await Driver.findOne({ user: userId });
-    if (driver) {
-      const { updateDriverLocation, persistDriverLocationMongo } = await import('../services/locationService.js');
-      await updateDriverLocation(driver._id, longitude, latitude, address || '');
-      await persistDriverLocationMongo(driver._id, longitude, latitude, address || '', {
+  // Update user location. Always ensure type: 'Point' is set for valid GeoJSON
+  const saveUserLocation = () =>
+    User.updateOne(
+      { _id: userId },
+      {
+        $set: {
+          currentLocation: {
+            type: 'Point',
+            coordinates: [longitude, latitude],
+            address: address || user.currentLocation?.address || null,
+            lastUpdated: new Date(),
+          },
+        },
+      }
+    );
+
+  const driver =
+    user.role === 'driver'
+      ? await Driver.findOne({ user: userId }).select('user currentLocation').lean()
+      : null;
+
+  if (!driver) {
+    await saveUserLocation();
+  } else {
+    const { updateDriverLocation, persistDriverLocationMongo } = await import('../services/locationService.js');
+    // Never save a loaded driver document here: it holds the previous point and would write it back.
+    const [, , , onTrip] = await Promise.all([
+      saveUserLocation(),
+      updateDriverLocation(driver._id, longitude, latitude, address || ''),
+      persistDriverLocationMongo(driver._id, longitude, latitude, address || '', {
         accuracy,
         capturedAt,
         ageMs,
-      });
-      // Do not driver.save() here. The document in memory still has the previous
-      // currentLocation, and saving it would write that stale point back over
-      // lastRealFixAt. lastActiveAt is a separate field.
-      driver.lastActiveAt = new Date();
-      await Driver.updateOne({ _id: driver._id }, { $set: { lastActiveAt: driver.lastActiveAt } });
-      if (driver.currentLocation && Array.isArray(driver.currentLocation.coordinates)) {
-        driver.currentLocation.coordinates = [Number(longitude), Number(latitude)];
-        driver.currentLocation.lastUpdated = new Date();
-      }
+      }),
+      Ride.exists({
+        driver: driver._id,
+        status: { $in: ['accepted', 'driver_en_route', 'arrived', 'in-progress'] },
+      }),
+    ]);
+
+    // Everything below is about the current trip. Most drivers sending GPS are waiting for one.
+    if (onTrip) {
+      driver.currentLocation = {
+        ...driver.currentLocation,
+        coordinates: [Number(longitude), Number(latitude)],
+        lastUpdated: new Date(),
+      };
 
       const { updateDriverLocationForAcceptedRide } = await import('../services/rideMovementService.js');
       await updateDriverLocationForAcceptedRide(driver._id, { lat: latitude, lng: longitude });
@@ -824,19 +849,9 @@ export const updateLocation = asyncHandler(async (req, res) => {
         logger.warn(`Pusher driver-location-update skipped: ${err.message}`);
       }
 
-      logger.info(`Driver location updated for driver ${driver._id}`);
+      logger.debug(`Driver location updated for driver ${driver._id}`);
     }
   }
-
-  // Update user location (for passengers)
-  // Always ensure type: 'Point' is set for valid GeoJSON
-  user.currentLocation = {
-    type: 'Point',
-    coordinates: [longitude, latitude],
-    address: address || user.currentLocation?.address || null,
-    lastUpdated: new Date(),
-  };
-  await user.save();
 
   res.json({
     status: 'success',
@@ -1609,7 +1624,7 @@ export const getPendingRides = asyncHandler(async (req, res) => {
 export const getCurrentRideOffer = asyncHandler(async (req, res) => {
   const userId = req.user._id;
 
-  const driver = await Driver.findOne({ user: userId });
+  const driver = await Driver.findOne({ user: userId }).select('_id').lean();
   if (!driver) {
     return res.json({ status: 'success', data: { ride: null } });
   }
@@ -2310,7 +2325,13 @@ export const rejectRide = asyncHandler(async (req, res) => {
             .populate('rider', 'name phone profileImage rating deviceToken')
             .populate('vehicleType');
           if (!rideDoc) return;
-          const matchedDrivers = await rideMatchingService.findAndMatchDrivers(rideDoc, 10, 5);
+          // Drivers already asked cannot be offered this ride again, so look past them.
+          const matchedDrivers = await rideMatchingService.findAndMatchDrivers(
+            rideDoc,
+            10,
+            5,
+            rideDoc.notifiedDriverIds
+          );
           if (matchedDrivers.length > 0) {
           await dispatchRide(rideDoc, matchedDrivers);
           } else {

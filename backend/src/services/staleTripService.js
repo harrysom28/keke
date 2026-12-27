@@ -5,6 +5,7 @@ import logger from '../utils/logger.js';
 import { getSocketService } from './socketService.js';
 import { logRideAudit } from './rideAuditLogService.js';
 import { safeTrigger } from './pusherService.js';
+import { runExclusive } from './jobLease.js';
 
 // 15 minutes is a real signal-loss window (device dead, network gone, app
 // killed by OEM). The old 8-minute value fired on normal trips because the
@@ -57,21 +58,36 @@ async function emitTripEventToRiderAndDriver(ride, event, payload) {
   }
 }
 
-export async function flagRideAsStaleTimeout(ride) {
+/**
+ * Change a ride only if it is still in the state the sweep saw. The sweep handles rides one by one, so a trip can start,
+ * end or come back online before its turn; saving the copy read earlier would undo that.
+ */
+async function claimRide(ride, stillStale, $set, note) {
+  const claimed = await Ride.findOneAndUpdate(
+    { _id: ride._id, status: ride.status, ...stillStale },
+    { $set, $push: { statusHistory: { status: $set.status, timestamp: new Date(), note } } }
+  );
+  if (claimed) ride.status = $set.status;
+  return Boolean(claimed);
+}
+
+export async function flagRideAsStaleTimeout(ride, stillStale = {}) {
   if (!ride || ride.status !== 'in-progress') return false;
 
-  stopRideAutomationTimers(ride._id);
+  const claimed = await claimRide(
+    ride,
+    stillStale,
+    {
+      status: 'issue_flagged',
+      completed_by: 'system',
+      completion_reason: 'timeout',
+      flag: ride.flag || 'stale_timeout',
+    },
+    `Auto-flagged by system (no driver GPS ping for > ${STALE_MINUTES}m)`
+  );
+  if (!claimed) return false;
 
-  ride.status = 'issue_flagged';
-  ride.completed_by = 'system';
-  ride.completion_reason = 'timeout';
-  ride.flag = ride.flag || 'stale_timeout';
-  ride.statusHistory.push({
-    status: 'issue_flagged',
-    timestamp: new Date(),
-    note: `Auto-flagged by system (no driver GPS ping for > ${STALE_MINUTES}m)`,
-  });
-  await ride.save();
+  stopRideAutomationTimers(ride._id);
 
   if (ride.driver) {
     try {
@@ -134,9 +150,13 @@ class StaleTripService {
 
   start() {
     if (this.intervalId) return;
-    this.intervalId = setInterval(() => this.tick(), TICK_MS);
+    const run = () =>
+      runExclusive('stale-trips', TICK_MS * 0.9, () => this.tick()).catch((err) =>
+        logger.error(`Stale trip tick failed: ${err.message}`)
+      );
+    this.intervalId = setInterval(run, TICK_MS);
     // Run once on boot
-    this.tick().catch(() => {});
+    run();
     logger.info('Stale trip service started');
   }
 
@@ -177,7 +197,7 @@ class StaleTripService {
 
       for (const ride of staleRides) {
         try {
-          await flagRideAsStaleTimeout(ride);
+          await flagRideAsStaleTimeout(ride, { lastDriverLocationAt: ride.lastDriverLocationAt ?? null });
         } catch (err) {
           logger.error(`Failed to flag stale ride ${ride?._id}: ${err.message}`);
         }
@@ -196,21 +216,23 @@ class StaleTripService {
 
       for (const ride of staleSearchingRides) {
         try {
-          ride.status = 'cancelled';
-          ride.completed_by = null;
-          ride.completion_reason = null;
-          ride.cancellation = {
-            cancelledBy: 'system',
-            reason: 'No driver found within time limit',
-            cancelledAt: new Date(),
-            cancellationFee: 0,
-          };
-          ride.statusHistory.push({
-            status: 'cancelled',
-            timestamp: new Date(),
-            note: `Auto-cancelled by system: no driver found after ${STALE_SEARCHING_MINUTES} minutes`,
-          });
-          await ride.save({ validateBeforeSave: false });
+          const claimed = await claimRide(
+            ride,
+            { updatedAt: { $lt: searchCutoff } },
+            {
+              status: 'cancelled',
+              completed_by: null,
+              completion_reason: null,
+              cancellation: {
+                cancelledBy: 'system',
+                reason: 'No driver found within time limit',
+                cancelledAt: new Date(),
+                cancellationFee: 0,
+              },
+            },
+            `Auto-cancelled by system: no driver found after ${STALE_SEARCHING_MINUTES} minutes`
+          );
+          if (!claimed) continue;
 
           stopRideAutomationTimers(ride._id);
 
@@ -262,7 +284,7 @@ class StaleTripService {
 
       for (const ride of stuckPrePickupRides) {
         try {
-          await autoCancelStuckPrePickupRide(ride);
+          await autoCancelStuckPrePickupRide(ride, prePickupCutoff);
         } catch (err) {
           logger.error(`Failed to auto-cancel stuck ride ${ride?._id}: ${err.message}`);
         }
@@ -283,9 +305,30 @@ class StaleTripService {
   }
 }
 
-async function autoCancelStuckPrePickupRide(ride) {
+async function autoCancelStuckPrePickupRide(ride, cutoff) {
   const previousStatus = ride.status;
   const rideId = ride._id;
+
+  // Before any money moves: the trip may have started since the sweep read it.
+  const claimed = await claimRide(
+    ride,
+    { updatedAt: { $lt: cutoff } },
+    {
+      status: 'cancelled',
+      completed_by: 'system',
+      completion_reason: 'timeout',
+      cancellation: {
+        cancelledBy: 'system',
+        reason: `Auto-cancelled: stuck in ${previousStatus} > ${STALE_PRE_PICKUP_MINUTES}m without progress`,
+        cancelledAt: new Date(),
+        cancellationFee: 0,
+        cancellationScenario: 'driverCancel',
+      },
+      ...(ride.paymentMethod === 'wallet' ? { paymentStatus: 'refunded' } : {}),
+    },
+    `Auto-cancelled by system: no progress from ${previousStatus} for ${STALE_PRE_PICKUP_MINUTES}m`
+  );
+  if (!claimed) return;
 
   if (ride.paymentMethod === 'wallet') {
     try {
@@ -310,24 +353,6 @@ async function autoCancelStuckPrePickupRide(ride) {
       );
     }
   }
-
-  ride.status = 'cancelled';
-  ride.completed_by = 'system';
-  ride.completion_reason = 'timeout';
-  ride.cancellation = {
-    cancelledBy: 'system',
-    reason: `Auto-cancelled: stuck in ${previousStatus} > ${STALE_PRE_PICKUP_MINUTES}m without progress`,
-    cancelledAt: new Date(),
-    cancellationFee: 0,
-    cancellationScenario: 'driverCancel',
-  };
-  ride.statusHistory.push({
-    status: 'cancelled',
-    timestamp: new Date(),
-    note: `Auto-cancelled by system: no progress from ${previousStatus} for ${STALE_PRE_PICKUP_MINUTES}m`,
-  });
-  if (ride.paymentMethod === 'wallet') ride.paymentStatus = 'refunded';
-  await ride.save({ validateBeforeSave: false });
 
   stopRideAutomationTimers(rideId);
 

@@ -1,44 +1,80 @@
 import crypto from 'crypto';
-import rateLimit from 'express-rate-limit';
+import rateLimit, { MemoryStore } from 'express-rate-limit';
 import RedisStore from 'rate-limit-redis';
 import logger from '../utils/logger.js';
-import { getRedisClient } from '../config/redis.js';
+import { getRedisClient, isRedisConfigured, withRedisTimeout } from '../config/redis.js';
 import { normalizePhone } from '../utils/phone.js';
 
 const windowMs = parseInt(process.env.RATE_LIMIT_WINDOW_MS || '900000', 10);
 /** Mobile apps poll several endpoints; default 100/15min per IP was too easy to hit from one driver session. */
 const maxRequests = parseInt(process.env.RATE_LIMIT_MAX_REQUESTS || '1000', 10);
 
+let lastFallbackLogAt = 0;
+
 /**
- * Set in server startup after ensureRedisConnected():
- * - "true"  → Redis-backed store (cluster-safe)
- * - "false" → default in-memory store per process
+ * Counts in Redis, so all server copies share one limit. While Redis is unreachable it counts in this process's memory
+ * instead. Every request passes a limiter, so an error here would take the whole API down with Redis.
  */
-function shouldUseRedisStore() {
-  if (process.env.NODE_ENV === 'test') {
-    return false;
+export class ResilientRateLimitStore {
+  constructor(prefix, getClient = getRedisClient) {
+    this.prefix = prefix;
+    this.getClient = getClient;
+    this.memory = new MemoryStore();
+    this.redis = null;
   }
-  return process.env.USE_REDIS_RATE_LIMIT_STORE === 'true';
+
+  init(options) {
+    this.options = options;
+    this.memory.init(options);
+  }
+
+  redisStore() {
+    if (!this.redis) {
+      const store = new RedisStore({
+        sendCommand: (...args) => withRedisTimeout(this.getClient().sendCommand(args)),
+        prefix: this.prefix,
+      });
+      // Loaded up front by the library and reloaded on use; a failure here must not be an unhandled rejection.
+      store.incrementScriptSha.catch(() => {});
+      store.getScriptSha.catch(() => {});
+      store.init(this.options);
+      this.redis = store;
+    }
+    return this.redis;
+  }
+
+  async run(method, key) {
+    if (this.getClient()?.isReady) {
+      try {
+        return await this.redisStore()[method](key);
+      } catch (err) {
+        if (Date.now() - lastFallbackLogAt > 60_000) {
+          lastFallbackLogAt = Date.now();
+          logger.warn(`Rate limiting in memory, Redis failed: ${err.message}`);
+        }
+      }
+    }
+    return this.memory[method](key);
+  }
+
+  increment(key) {
+    return this.run('increment', key);
+  }
+
+  decrement(key) {
+    return this.run('decrement', key);
+  }
+
+  resetKey(key) {
+    return this.run('resetKey', key);
+  }
 }
 
 function makeRedisStore(prefix) {
-  if (!shouldUseRedisStore()) {
+  if (process.env.NODE_ENV === 'test' || !isRedisConfigured()) {
     return undefined;
   }
-
-  return new RedisStore({
-    sendCommand: async (...args) => {
-      const client = getRedisClient();
-      if (!client) {
-        throw new Error('Redis client not available for rate limit');
-      }
-      if (!client.isOpen) {
-        await client.connect();
-      }
-      return client.sendCommand(args);
-    },
-    prefix,
-  });
+  return new ResilientRateLimitStore(prefix);
 }
 
 /** Authenticated requests get a per-user bucket; unauthenticated stay IP-keyed. */
