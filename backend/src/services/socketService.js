@@ -186,7 +186,7 @@ class SocketService {
           plate_number: driver.vehicleDetails?.plateNumber,
           color: driver.vehicleDetails?.color,
         },
-        location: driver.currentLocation ? {
+        location: driver.currentLocation?.coordinates?.length === 2 ? {
           latitude: driver.currentLocation.coordinates[1],
           longitude: driver.currentLocation.coordinates[0],
         } : null,
@@ -298,7 +298,7 @@ class SocketService {
           plate_number: driver.vehicleDetails?.plateNumber,
           color: driver.vehicleDetails?.color,
         },
-        location: driver.currentLocation ? {
+        location: driver.currentLocation?.coordinates?.length === 2 ? {
           latitude: driver.currentLocation.coordinates[1],
           longitude: driver.currentLocation.coordinates[0],
         } : null,

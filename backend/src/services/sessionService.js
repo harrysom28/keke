@@ -157,3 +157,16 @@ export async function revokeSessions(userId, deviceId = null) {
   logger.debug(`Revoked sessions for user ${userId}${deviceId ? ` device ${deviceId}` : ''}`);
   return result;
 }
+
+/**
+ * Revoke every session except those on the given device. Used after a password change, where the person changing it
+ * stays signed in on the device in their hand.
+ */
+export async function revokeOtherSessions(userId, keepDeviceId) {
+  const result = await UserSession.updateMany(
+    { userId, deviceId: { $ne: keepDeviceId }, revoked: false },
+    { revoked: true }
+  );
+  logger.debug(`Revoked other sessions for user ${userId}`);
+  return result;
+}

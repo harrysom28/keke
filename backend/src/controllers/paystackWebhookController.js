@@ -9,6 +9,7 @@ import Payment from '../models/Payment.js';
 import WalletFundingTransaction from '../models/WalletFundingTransaction.js';
 import logger from '../utils/logger.js';
 import { creditWalletFromPaystack } from '../services/walletFundingService.js';
+import { fulfilRideCardPayment, parsePaystackMetadata } from '../services/rideCardPaymentService.js';
 import PaystackWebhookEvent from '../models/PaystackWebhookEvent.js';
 import PaystackUnmatchedEvent from '../models/PaystackUnmatchedEvent.js';
 
@@ -17,7 +18,9 @@ const PAYSTACK_SECRET = process.env.PAYSTACK_SECRET_KEY || process.env.PAYSTACK_
 function verifyPaystackSignature(payload, signature) {
   if (!PAYSTACK_SECRET || !signature) return false;
   const hash = crypto.createHmac('sha512', PAYSTACK_SECRET).update(payload).digest('hex');
-  return hash === signature;
+  const expected = Buffer.from(hash, 'utf8');
+  const received = Buffer.from(String(signature), 'utf8');
+  return expected.length === received.length && crypto.timingSafeEqual(expected, received);
 }
 
 function paystackLog(level, message, meta = {}) {
@@ -77,7 +80,7 @@ async function handleChargeSuccess(event, ip) {
   const reference = data.reference;
   const amountKobo = Number(data.amount);
   const amountNaira = amountKobo / 100;
-  const metadata = data.metadata || {};
+  const metadata = parsePaystackMetadata(data.metadata);
   const channel = (data.channel || data.authorization?.channel || '').toLowerCase();
   const customerCode = data.customer?.customer_code;
 
@@ -96,6 +99,22 @@ async function handleChargeSuccess(event, ip) {
   if (existingLedger) {
     paystackLog('info', 'Paystack reference already processed (idempotent)', { reference });
     return;
+  }
+
+  // Payment for a ride, not a top-up: must never reach the wallet-crediting branches below.
+  if (metadata.type === 'ride_card') {
+    const result = await fulfilRideCardPayment({ reference, amountKobo, metadata });
+    if (result.outcome !== 'needs_review') return;
+    await recordUnmatchedPaystackCharge({
+      reference,
+      kind: 'unmatched',
+      customerCode,
+      amount: amountNaira,
+      channel,
+      reason: `ride card: ${result.reason}`,
+      rawPayload: event,
+    });
+    return 'unmatched';
   }
 
   let userId = metadata.userId;

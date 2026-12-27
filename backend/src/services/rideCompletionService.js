@@ -78,7 +78,6 @@ export async function emitTripEvent(ride, event, payload, { rider = true, driver
  * @param {object} ride    Ride document (in-progress)
  * @param {object} driver  Driver document
  * @param {object} opts
- * @param {string} [opts.paymentStatus]  client-supplied status for non-cash, non-prepaid rides
  * @param {string} [opts.completedBy]    'driver' (default)
  * @param {object} [opts.proximity]      { fields, flag } from proximityFieldsForCompletion
  * @param {object} [opts.extraSet]       additional fields to set atomically (e.g. rider response)
@@ -87,7 +86,7 @@ export async function emitTripEvent(ride, event, payload, { rider = true, driver
 export async function finalizeDriverCompletion(
   ride,
   driver,
-  { paymentStatus, completedBy = 'driver', proximity = null, extraSet = null } = {}
+  { completedBy = 'driver', proximity = null, extraSet = null } = {}
 ) {
   const rideId = ride._id.toString();
   const userId = driver.user;
@@ -108,10 +107,10 @@ export async function finalizeDriverCompletion(
   // Prepaid Paystack card — keep charged until processRidePayment settles + credits driver
   const isPrepaidCard = ride.paymentMethod === 'card' && ['held', 'charged'].includes(ride.paymentStatus);
   if (!isEscrowWallet && !isPrepaidCard) {
-    if (ride.paymentMethod === 'cash') {
+    // Never take the driver app's word that a ride is paid. 'pending' lets processRidePayment below really charge the
+    // rider; marking it 'completed' here made that step skip the charge as "already processed".
+    if (ride.paymentMethod === 'cash' || !['completed', 'settled'].includes(ride.paymentStatus)) {
       set.paymentStatus = 'pending';
-    } else {
-      set.paymentStatus = paymentStatus || 'completed';
     }
   }
 

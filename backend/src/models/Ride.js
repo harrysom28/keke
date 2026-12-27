@@ -167,6 +167,8 @@ const rideSchema = new mongoose.Schema(
       enum: ['pending', 'completed', 'failed', 'refunded', 'held', 'charged', 'settled', 'partial', 'cash_collected'],
       default: 'pending',
     },
+    /** Paystack reference of the card charge that paid for this ride. */
+    cardPaymentReference: { type: String, default: null },
     promoCode: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'Promocode',

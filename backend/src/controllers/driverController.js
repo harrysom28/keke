@@ -52,6 +52,7 @@ import {
   cancelUnacceptedRide,
 } from '../services/driverNotificationService.js';
 import RideOffer from '../models/RideOffer.js';
+import { isRideParticipant } from '../utils/rideParticipants.js';
 import mongoose from 'mongoose';
 import { offerUnassignedScheduledRide } from '../services/scheduledRideService.js';
 import {
@@ -937,8 +938,13 @@ export const getLocations = asyncHandler(async (req, res) => {
   }
 
   if (type === 'passengers' && rideId) {
-    // Get passenger location for a specific ride
+    // Name, phone and live position of a rider: only for the two people on the ride, and admins.
+    if (!mongoose.isValidObjectId(rideId)) throw new ValidationError('Invalid ride ID');
     const ride = await Ride.findById(rideId).populate('rider', 'name phone profileImage currentLocation');
+    if (!ride) throw new NotFoundError('Ride');
+    if (!(await isRideParticipant(ride, req.user))) {
+      throw new AuthorizationError('You are not part of this ride');
+    }
     if (ride && ride.rider) {
       const rider = ride.rider;
       const riderId = rider?._id != null ? String(rider._id) : 'unknown';
@@ -2696,7 +2702,7 @@ export const startRide = asyncHandler(async (req, res) => {
  */
 export const completeRide = asyncHandler(async (req, res) => {
   const userId = req.user._id;
-  const { rideId, paymentStatus, location, reason, dropoff_flow: dropoffFlow } = req.body;
+  const { rideId, location, reason, dropoff_flow: dropoffFlow } = req.body;
 
   const driver = await Driver.findOne({ user: userId });
   if (!driver) {
@@ -2731,7 +2737,6 @@ export const completeRide = asyncHandler(async (req, res) => {
       );
     }
     ({ ride: completedRide } = await finalizeDriverCompletion(ride, driver, {
-      paymentStatus,
       completedBy: 'driver',
       proximity: {
         fields: {
@@ -2769,7 +2774,6 @@ export const completeRide = asyncHandler(async (req, res) => {
     // ── End proximity check ──────────────────────────────────────────────────
 
     ({ ride: completedRide } = await finalizeDriverCompletion(ride, driver, {
-      paymentStatus,
       completedBy: 'driver',
       proximity,
     }));
@@ -2925,21 +2929,40 @@ export const confirmPayment = asyncHandler(async (req, res) => {
     throw new ConflictError('Payment already confirmed');
   }
 
+  // A driver can vouch for cash in their own hand, never for money the platform should have received: confirming
+  // credits their withdrawable wallet, so a non-cash ride needs a completed payment on record.
+  const isCashRide = String(ride.paymentMethod || '').toLowerCase() === 'cash';
+  if (!isCashRide && !(await Payment.exists({ ride: ride._id, status: 'completed' }))) {
+    throw new ConflictError('This ride has not been paid in the app yet, so it cannot be confirmed.');
+  }
+
+  const previousPaymentStatus = ride.paymentStatus;
+  const claim = await Ride.updateOne(
+    { _id: ride._id, paymentStatus: previousPaymentStatus },
+    { $set: { paymentStatus: 'completed' } }
+  );
+  if (claim.modifiedCount !== 1) {
+    throw new ConflictError('Payment already confirmed');
+  }
   ride.paymentStatus = 'completed';
-  await ride.save();
 
   // Cash is paid directly to the driver and must never hit the withdrawable
   // wallet. Only credit the wallet for non-cash (online/wallet/card) payments.
-  const isCashRide = String(ride.paymentMethod || '').toLowerCase() === 'cash';
   try {
-    if (!isCashRide) {
-      const { applyRideEarningToWallet } = await import('../services/paymentService.js');
+    const { applyRideEarningToWallet, accrueCashCommissionDebt } = await import('../services/paymentService.js');
+    if (isCashRide) {
+      // Usually done at completion already; this covers a ride whose payment step failed. Idempotent per ride.
+      await accrueCashCommissionDebt(ride);
+    } else {
       await applyRideEarningToWallet(ride);
     }
-    driver.totalRides += 1;
-    await driver.save();
+    // processRidePayment counted the ride when it recorded the cash.
+    if (previousPaymentStatus !== 'cash_collected') {
+      driver.totalRides += 1;
+      await driver.save();
+    }
   } catch (err) {
-    logger.error(`applyRideEarningToWallet failed for ride ${rideId}: ${err.message}`);
+    logger.error(`Ride earning/commission failed for ride ${rideId}: ${err.message}`);
   }
 
   // Check and award driver challenges (in case payment was confirmed after ride complete)
@@ -3012,6 +3035,9 @@ export const confirmPayment = asyncHandler(async (req, res) => {
 /**
  * Change payment method - POST /api/driver/ride/change-payment
  */
+/** Sanity limit against typos. The change is paid from the driver's own wallet (paymentController.retrieveChange). */
+const MAX_CASH_CHANGE_NAIRA = 20000;
+
 export const changePaymentMethod = asyncHandler(async (req, res) => {
   const userId = req.user._id;
   const { rideId, paymentMethod, amount } = req.body;
@@ -3039,10 +3065,25 @@ export const changePaymentMethod = asyncHandler(async (req, res) => {
     if (!validMethods.includes(paymentMethod)) {
       throw new ValidationError('Invalid payment method');
     }
-    ride.paymentMethod = paymentMethod;
+    if (paymentMethod !== ride.paymentMethod) {
+      // A driver may only fall back to cash, and only while nothing has been taken from the rider: switching a ride
+      // with a wallet hold or a card charge would strand that money.
+      const hasHold = await UserWalletTransaction.exists({ idempotencyKey: `hold:${ride._id}`, type: 'hold' });
+      if (paymentMethod !== 'cash' || hasHold || !['pending', 'failed'].includes(ride.paymentStatus)) {
+        throw new ValidationError('The payment method for this ride cannot be changed');
+      }
+      ride.paymentMethod = 'cash';
+    }
   }
-  if (amount != null && amount !== '' && !Number.isNaN(parseFloat(amount))) {
-    ride.changeAmount = parseFloat(amount);
+  if (amount != null && amount !== '') {
+    const change = Math.round(Number(amount) * 100) / 100;
+    if (!Number.isFinite(change) || change < 0 || change > MAX_CASH_CHANGE_NAIRA) {
+      throw new ValidationError(`Change must be between ₦0 and ₦${MAX_CASH_CHANGE_NAIRA.toLocaleString()}`);
+    }
+    if (ride.paymentMethod !== 'cash') {
+      throw new ValidationError('Change can only be recorded for cash rides');
+    }
+    ride.changeAmount = change;
   }
   await ride.save();
 

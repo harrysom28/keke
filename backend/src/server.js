@@ -38,7 +38,7 @@ import { connectDB, disconnectDB } from './config/database.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 import { ensureRedisConnected, closeRedisConnection, isRedisConfigured } from './config/redis.js';
-import { securityMiddleware } from './middleware/security.js';
+import { securityMiddleware, sanitizeBody } from './middleware/security.js';
 import { optionalAuth } from './middleware/auth.js';
 import { initRateLimiters, limiters } from './middleware/rateLimiter.js';
 import {
@@ -50,6 +50,7 @@ import {
 } from './utils/errors.js';
 import logger from './utils/logger.js';
 import { initializeSocketService } from './services/socketService.js';
+import { registerRoomHandlers } from './services/socketRooms.js';
 import scheduledRideService from './services/scheduledRideService.js';
 import staleTripService from './services/staleTripService.js';
 import { schedulePreloadRefresh } from './services/placeSearchPreload.js';
@@ -134,7 +135,7 @@ const paystackWebhookMiddleware = [
   express.raw({ type: 'application/json' }),
   (req, res, next) => {
     req.rawBody = req.body?.toString?.() ?? (typeof req.body === 'string' ? req.body : '');
-    req.body = req.rawBody ? JSON.parse(req.rawBody) : {};
+    // handlePaystackWebhook parses rawBody itself, after checking the signature.
     next();
   },
   (req, res) => {
@@ -147,6 +148,7 @@ app.post('/api/paystack/webhook', ...paystackWebhookMiddleware);
 // Body parser middleware
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+app.use(sanitizeBody);
 
 // Compression middleware
 app.use(compression());
@@ -341,9 +343,9 @@ io.on('connection', (socket) => {
   };
 
   // Authenticate socket with JWT token
-  socket.on('authenticate', async (data) => {
+  const authenticateSocket = async (data) => {
     try {
-      const { token, userId, userRole } = data;
+      const { token, userId, userRole } = data || {};
 
       // In production, require JWT token
       if (process.env.NODE_ENV === 'production' && !token) {
@@ -424,6 +426,9 @@ io.on('connection', (socket) => {
       socket.emit('authentication-error', { message: 'Authentication failed' });
       socket.disconnect();
     }
+  };
+  socket.on('authenticate', (data) => {
+    socket.authReady = authenticateSocket(data);
   });
 
   socket.on('disconnect', () => {
@@ -433,70 +438,20 @@ io.on('connection', (socket) => {
     }
   });
 
-  // Join user room for private messages (only allow own room)
-  socket.on('join', (userId) => {
-    const uid = userId != null ? String(userId) : '';
-    if (socket.userId && socket.userId.toString() !== uid) {
-      logger.warn(`Socket ${socket.id} attempted to join user:${uid}, authenticated as ${socket.userId}`);
-      return;
-    }
-    if (uid) {
-      socket.join(`user:${uid}`);
-      if (!socket.userId) socket.userId = uid;
-      logger.info(`Socket ${socket.id} joined room: user:${uid}`);
-    }
-  });
-
-  // Join driver room (only allow own driver id)
-  socket.on('join-driver', (driverId) => {
-    const did = driverId != null ? String(driverId) : '';
-    if (socket.driverId && socket.driverId.toString() !== did) {
-      logger.warn(`Socket ${socket.id} attempted to join driver:${did}, authenticated as driver:${socket.driverId}`);
-      return;
-    }
-    if (did) {
-      socket.join(`driver:${did}`);
-      socket.join('available-drivers');
-      if (!socket.driverId) socket.driverId = did;
-      logger.info(`Socket ${socket.id} joined driver room: ${did}`);
-    }
-  });
-
-  // Leave user room (only allow leaving own room)
-  socket.on('leave', (userId) => {
-    const uid = userId != null ? String(userId) : '';
-    if (socket.userId && socket.userId.toString() !== uid) {
-      logger.warn(`Socket ${socket.id} attempted to leave user:${uid}, authenticated as ${socket.userId}`);
-      return;
-    }
-    if (uid) {
-      socket.leave(`user:${uid}`);
-      logger.info(`Socket ${socket.id} left room: user:${uid}`);
-    }
-  });
+  // Rooms: only the authenticated user's own, and chats of rides they are part of
+  registerRoomHandlers(socket);
 
   // Handle ride acceptance from driver
   socket.on('accept-ride', async (data) => {
     try {
       // This would be handled by the driverController.acceptRide
       // Socket is mainly for notifications
-      logger.info(`Driver ${socket.driverId} accepted ride ${data.rideId} via socket`);
+      logger.info(`Driver ${socket.driverId} accepted ride ${data?.rideId} via socket`);
     } catch (error) {
       logger.error(`Error handling ride acceptance: ${error.message}`);
     }
   });
 
-  // Handle chat room joining
-  socket.on('join-ride-chat', (rideId) => {
-    socket.join(`ride:${rideId}`);
-    logger.info(`Socket ${socket.id} joined ride chat room: ${rideId}`);
-  });
-
-  // Handle chat room leaving
-  socket.on('leave-ride-chat', (rideId) => {
-    socket.leave(`ride:${rideId}`);
-    logger.info(`Socket ${socket.id} left ride chat room: ${rideId}`);
-  });
 });
 
 // Connect to databases
@@ -512,6 +467,12 @@ const startServer = async () => {
           'CORS_ORIGIN is empty in production — browser requests with an Origin header will be rejected until CORS_ORIGIN is set'
         );
       }
+    }
+
+    if (process.env.NODE_ENV === 'production' && !trustProxyEnv) {
+      logger.warn(
+        'TRUST_PROXY is not set in production — behind a proxy every visitor shares one IP address and one IP rate limit. Set TRUST_PROXY=1 for a single proxy such as Traefik'
+      );
     }
 
     // Connect to MongoDB

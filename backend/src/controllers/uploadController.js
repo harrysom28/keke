@@ -1,4 +1,4 @@
-import { uploadSingle, uploadMultiple, uploadFields, handleUploadError, getFileUrl, uploadToCloudinary } from '../services/fileUploadService.js';
+import { uploadSingle, uploadMultiple, uploadFields, handleUploadError, getFileUrl, uploadToCloudinary, safeFolder } from '../services/fileUploadService.js';
 import { NotFoundError, ValidationError } from '../utils/errors.js';
 import { asyncHandler } from '../utils/errors.js';
 import logger from '../utils/logger.js';
@@ -203,7 +203,7 @@ export const uploadFile = [
 
     // If using Cloudinary, upload from buffer
     if (process.env.UPLOAD_PROVIDER === 'cloudinary' && req.file.buffer) {
-      const folder = req.body.folder || 'general';
+      const folder = safeFolder(req.body.folder);
       const cloudinaryResult = await uploadToCloudinary(req.file.buffer, folder, {});
       fileUrl = cloudinaryResult.url;
     }

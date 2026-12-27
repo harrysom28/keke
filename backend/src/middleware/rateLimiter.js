@@ -1,7 +1,9 @@
+import crypto from 'crypto';
 import rateLimit from 'express-rate-limit';
 import RedisStore from 'rate-limit-redis';
 import logger from '../utils/logger.js';
 import { getRedisClient } from '../config/redis.js';
+import { normalizePhone } from '../utils/phone.js';
 
 const windowMs = parseInt(process.env.RATE_LIMIT_WINDOW_MS || '900000', 10);
 /** Mobile apps poll several endpoints; default 100/15min per IP was too easy to hit from one driver session. */
@@ -46,19 +48,34 @@ export function userOrIpKey(req) {
   return `ip:${req.ip}`;
 }
 
-function otpRateLimitKey(req) {
+/**
+ * Bucket by the identity the route will actually look up. Reading any other body field would let a caller add a
+ * random extra field to every request and get a fresh bucket each time. Phone shapes (0803…, 234803…, +234 803…) are
+ * one account, so they share one bucket.
+ */
+export function otpRateLimitKey(req) {
   const body = req.body || {};
-  const raw =
-    body.phone ||
-    body.email_phone_number ||
-    body.email ||
-    body.emailPhoneNumber ||
-    '';
-  const normalized = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
-  if (normalized) {
-    return `otp:${normalized}`;
+  const isEmailRoute = /\/email\/(login|register)\b/.test(req.originalUrl || req.url || '');
+  const raw = isEmailRoute
+    ? body.email
+    : body.email_phone_number || body.emailPhoneNumber || body.phone || body.email;
+  const value = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (value) {
+    return `otp:${value.includes('@') ? value : normalizePhone(value) || value}`;
   }
   return req.ip || 'unknown';
+}
+
+/**
+ * Refresh is keyed by the token itself. Many riders share one carrier IP, so an IP bucket signs out honest users.
+ * Guessing tokens is not a concern (they are signed), and the general per-IP limiter still applies.
+ */
+export function refreshRateLimitKey(req) {
+  const token = req.body?.refresh_token;
+  if (typeof token === 'string' && token) {
+    return `rt:${crypto.createHash('sha256').update(token).digest('hex')}`;
+  }
+  return `ip:${req.ip}`;
 }
 
 /** Populated by initRateLimiters() — must run before importing route modules. */
@@ -281,6 +298,7 @@ export function initRateLimiters() {
     windowMs: 15 * 60 * 1000,
     max: process.env.NODE_ENV === 'production' ? 30 : 200,
     store: makeRedisStore('rl:refresh:'),
+    keyGenerator: refreshRateLimitKey,
     message: {
       status: 'error',
       message: 'Too many token refresh attempts, please try again later.',

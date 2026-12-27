@@ -41,6 +41,27 @@ const allowedMimeTypes = (process.env.ALLOWED_FILE_TYPES || 'image/jpeg,image/pn
   .split(',')
   .map((type) => type.trim());
 
+const EXTENSION_BY_MIME = {
+  'image/jpeg': '.jpg',
+  'image/jpg': '.jpg',
+  'image/png': '.png',
+  'image/gif': '.gif',
+  'image/webp': '.webp',
+  'image/heic': '.heic',
+  'image/heif': '.heif',
+  'application/pdf': '.pdf',
+};
+
+/**
+ * Extension for a stored file, from the checked type and never from the client's file name: a ".html" sent as
+ * image/png would otherwise be served from our own domain as a web page.
+ */
+export const safeExtension = (file) => EXTENSION_BY_MIME[String(file?.mimetype || '').toLowerCase()] || '.bin';
+
+/** Folder names come from the client: letters, digits, dash and underscore only. */
+export const safeFolder = (folder) =>
+  (typeof folder === 'string' && folder.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 50)) || 'general';
+
 // Maximum file size (5MB default)
 const maxFileSize = parseInt(process.env.MAX_FILE_SIZE || '5242880', 10); // 5MB
 
@@ -56,7 +77,7 @@ const getStorage = () => {
       acl: 'public-read',
       key: (req, file, cb) => {
         const fileType = file.fieldname || 'general';
-        const uniqueName = `${fileType}/${uuidv4()}${path.extname(file.originalname)}`;
+        const uniqueName = `${fileType}/${uuidv4()}${safeExtension(file)}`;
         cb(null, uniqueName);
       },
       contentType: multerS3.AUTO_CONTENT_TYPE,
@@ -92,7 +113,7 @@ const getStorage = () => {
       cb(null, destPath);
     },
     filename: (req, file, cb) => {
-      const uniqueName = `${uuidv4()}${path.extname(file.originalname)}`;
+      const uniqueName = `${uuidv4()}${safeExtension(file)}`;
       cb(null, uniqueName);
     },
   });
@@ -375,7 +396,7 @@ export const handleUploadError = (err, req, res, next) => {
     }
   }
 
-  if (err.message.includes('Invalid file type')) {
+  if (err?.message?.includes('Invalid file type')) {
     return res.status(400).json({
       status: 'error',
       message: err.message,

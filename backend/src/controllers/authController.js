@@ -7,7 +7,16 @@ import { addToBlacklist } from '../services/tokenBlacklist.js';
 import { extractTokenFromRequest } from '../middleware/auth.js';
 import { createSession, validateAndRotateSession, revokeSessions } from '../services/sessionService.js';
 import crypto from 'crypto';
-import { generateOTP, storeOTP, verifyOTP, deleteOTP, wasOtpIssuedRecently } from '../utils/otp.js';
+import {
+  generateOTP,
+  storeOTP,
+  verifyOTP,
+  deleteOTP,
+  wasOtpIssuedRecently,
+  storeSignupProof,
+  verifySignupProof,
+  clearSignupProof,
+} from '../utils/otp.js';
 import { cache } from '../config/redis.js';
 import { AuthenticationError, ValidationError, ConflictError, NotFoundError } from '../utils/errors.js';
 import { asyncHandler } from '../utils/errors.js';
@@ -285,6 +294,7 @@ export const verifyOTPCode = asyncHandler(async (req, res) => {
     { $set: { isVerified: true } },
     { runValidators: false }
   );
+  await storeSignupProof(user._id, otp);
 
   res.json({
     status: 'success',
@@ -391,16 +401,21 @@ export const completeSignup = asyncHandler(async (req, res) => {
     throw new NotFoundError('User');
   }
 
-  // OTP may already have been consumed by /confirm-otp (verifyOTP deletes it).
-  // If the user isn't verified yet, require a valid OTP here.
-  if (!user.isVerified) {
-    const identifier = email || phone;
-    const otpResult = await verifyOTP(identifier, otp, 'verification');
+  if (!user.isActive) {
+    throw new AuthenticationError('Your account has been deactivated');
+  }
+
+  // This endpoint returns login tokens, so the caller must ALWAYS prove they own the phone/email, also when the
+  // account is already verified. /confirm-otp consumes the code and leaves a proof bound to this user; a code that
+  // was never sent to /confirm-otp is still accepted directly. Neither is used up until the save below succeeds.
+  const proof = await verifySignupProof(user._id, otp);
+  if (!proof.valid) {
+    const otpResult = await verifyOTP(email || phone, otp, 'verification', { consume: false });
     if (!otpResult.valid) {
       throw new ValidationError(otpResult.message);
     }
-    user.isVerified = true;
   }
+  user.isVerified = true;
 
   user.name = name;
   if (optionalEmail?.trim()) user.email = String(optionalEmail).toLowerCase().trim();
@@ -423,7 +438,8 @@ export const completeSignup = asyncHandler(async (req, res) => {
 
   provisionDvaAsync(user._id);
 
-  // Best-effort delete OTP if still present (either identifier)
+  // Used up now. Best-effort delete of the OTP if still present (either identifier)
+  await clearSignupProof(user._id);
   if (phone) await deleteOTP(phone, 'verification');
   if (email) await deleteOTP(email, 'verification');
 
@@ -1160,6 +1176,8 @@ export const forgotPasswordReset = asyncHandler(async (req, res) => {
 
   user.password = password;
   await user.save();
+  // Whoever knew the old password must not stay signed in.
+  await revokeSessions(user._id);
 
   res.json({
     status: 'success',
@@ -1213,14 +1231,22 @@ export const googleAuthCallback = asyncHandler(async (req, res) => {
       payload = JSON.parse(Buffer.from(base64, 'base64').toString());
     }
 
-    const { sub: googleId, email, name, picture } = payload;
+    const { sub: googleId, name, picture } = payload;
+    if (!googleId) {
+      throw new ValidationError('Google authentication failed');
+    }
+    // Only an email Google has verified may be used to find or create an account.
+    const email =
+      payload.email && payload.email_verified !== false ? String(payload.email).toLowerCase() : null;
 
-    // Check if user exists by Google ID or email
-    let user = await User.findOne({
-      $or: [{ googleId }, { email: email?.toLowerCase() }],
-    });
+    // Google ID first, then email. Never query with an undefined email: it matches accounts that have none.
+    let user = await User.findOne({ googleId });
+    if (!user && email) user = await User.findOne({ email });
 
     if (user) {
+      if (!user.isActive) {
+        throw new AuthenticationError('Your account has been deactivated');
+      }
       // Update user info
       if (!user.googleId) {
         user.googleId = googleId;
@@ -1232,10 +1258,13 @@ export const googleAuthCallback = asyncHandler(async (req, res) => {
       if (device_token) user.deviceToken = device_token;
       await user.save();
     } else {
+      if (!email) {
+        throw new ValidationError('Your Google account has no verified email address');
+      }
       // Create new user
       const newUser = await User.create({
         name: name || 'User',
-        email: email.toLowerCase(),
+        email,
         phone: `+${Date.now()}`, // Temporary phone number
         googleId,
         profileImage: picture || null,
@@ -1249,23 +1278,8 @@ export const googleAuthCallback = asyncHandler(async (req, res) => {
       await newUser.save({ validateBeforeSave: false });
       user = newUser;
 
-      // Create Paystack DVA for wallet top-ups (best-effort). Drivers get DVA only when admin approves.
-      if (user.role !== 'driver') {
-        try {
-          const settings = await AdminSettings.findOne({ key: 'default' });
-          const preferredBank = settings?.dvaPreferredBank || 'wema-bank';
-          const dva = await createDVAForUser(user, preferredBank);
-          if (dva) {
-            user.topupAccountNumber = dva.account_number;
-            user.topupBankName = dva.bank_name;
-            user.topupAccountName = dva.account_name;
-            user.paystackCustomerCode = dva.paystackCustomerCode;
-            await user.save({ validateBeforeSave: false });
-          }
-        } catch (err) {
-          logger.warn(`Paystack DVA creation failed for Google user ${user._id}: ${err.message}`);
-        }
-      }
+      // Paystack DVA for wallet top-ups (best-effort). Drivers get one only when an admin approves them.
+      if (user.role !== 'driver') provisionDvaAsync(user._id);
     }
 
     const tokens = await issueTokenPairWithSession(user, req);
@@ -1286,6 +1300,7 @@ export const googleAuthCallback = asyncHandler(async (req, res) => {
     });
   } catch (error) {
     logger.error(`Google authentication error: ${error.message}`);
+    if (error.isOperational) throw error;
     throw new ValidationError('Google authentication failed');
   }
 });
