@@ -7,6 +7,7 @@
 
 import cron from 'node-cron';
 import logger from '../utils/logger.js';
+import { runExclusive } from '../services/jobLease.js';
 import { releaseAllPendingBalances } from '../services/walletService.js';
 import { reprocessStuckPaystackEvents } from '../controllers/paystackWebhookController.js';
 
@@ -28,7 +29,7 @@ async function runRelease() {
 }
 
 // Every 15 minutes; releasePendingForDriver is a no-op for wallets with no due credits.
-cron.schedule('*/15 * * * *', runRelease);
+cron.schedule('*/15 * * * *', () => runExclusive('wallet-release', 14 * 60_000, runRelease));
 
 let paystackReplayRunning = false;
 async function replayStuckPaystackEvents() {
@@ -43,7 +44,7 @@ async function replayStuckPaystackEvents() {
     paystackReplayRunning = false;
   }
 }
-cron.schedule('*/5 * * * *', replayStuckPaystackEvents);
+cron.schedule('*/5 * * * *', () => runExclusive('paystack-replay', 4.5 * 60_000, replayStuckPaystackEvents));
 
 // Catch up overdue credits shortly after boot (e.g. after downtime or deploys).
 setTimeout(runRelease, 15_000);

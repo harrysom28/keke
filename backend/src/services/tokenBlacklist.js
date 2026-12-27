@@ -4,7 +4,8 @@
  */
 import crypto from 'crypto';
 import jwt from 'jsonwebtoken';
-import { getRedisClient } from '../config/redis.js';
+import { getRedisClient, withRedisTimeout } from '../config/redis.js';
+import BlacklistedToken from '../models/BlacklistedToken.js';
 import logger from '../utils/logger.js';
 
 const BLACKLIST_PREFIX = 'blacklist:';
@@ -42,30 +43,29 @@ export async function addToBlacklist(token) {
   const hash = tokenHash(token);
   const ttl = getTokenTTL(token);
 
+  let saved = false;
   try {
     const redisClient = getRedisClient();
     if (redisClient?.isReady) {
-      await redisClient.setEx(`${BLACKLIST_PREFIX}${hash}`, ttl, '1');
-      logger.debug(`Token blacklisted (Redis): ${hash.substring(0, 12)}...`);
-      return true;
+      await withRedisTimeout(redisClient.setEx(`${BLACKLIST_PREFIX}${hash}`, ttl, '1'));
+      saved = true;
     }
   } catch (err) {
     logger.warn(`Redis blacklist failed: ${err.message}`);
   }
 
-  // MongoDB fallback
+  // Always in MongoDB too: it is what isBlacklisted reads while Redis is down.
   try {
-    const { BlacklistedToken } = await import('../models/BlacklistedToken.js');
-    await BlacklistedToken.create({
-      tokenHash: hash,
-      expiresAt: new Date(Date.now() + ttl * 1000),
-    });
-    logger.debug(`Token blacklisted (MongoDB): ${hash.substring(0, 12)}...`);
-    return true;
+    await BlacklistedToken.updateOne(
+      { tokenHash: hash },
+      { $set: { expiresAt: new Date(Date.now() + ttl * 1000) } },
+      { upsert: true }
+    );
+    saved = true;
   } catch (err) {
     logger.error(`MongoDB blacklist failed: ${err.message}`);
-    return false;
   }
+  return saved;
 }
 
 /**
@@ -81,7 +81,7 @@ export async function isBlacklisted(token) {
   try {
     const redisClient = getRedisClient();
     if (redisClient?.isReady) {
-      const val = await redisClient.get(`${BLACKLIST_PREFIX}${hash}`);
+      const val = await withRedisTimeout(redisClient.get(`${BLACKLIST_PREFIX}${hash}`));
       return val === '1';
     }
   } catch (err) {
@@ -90,7 +90,6 @@ export async function isBlacklisted(token) {
 
   // MongoDB fallback
   try {
-    const { BlacklistedToken } = await import('../models/BlacklistedToken.js');
     const found = await BlacklistedToken.findOne({
       tokenHash: hash,
       expiresAt: { $gt: new Date() },

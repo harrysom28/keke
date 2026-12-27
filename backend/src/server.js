@@ -37,7 +37,7 @@ import { connectDB, disconnectDB } from './config/database.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-import { ensureRedisConnected, closeRedisConnection, isRedisConfigured } from './config/redis.js';
+import { ensureRedisConnected, closeRedisConnection, getRedisClient, isRedisConfigured } from './config/redis.js';
 import { securityMiddleware, sanitizeBody } from './middleware/security.js';
 import { optionalAuth } from './middleware/auth.js';
 import { initRateLimiters, limiters } from './middleware/rateLimiter.js';
@@ -111,6 +111,15 @@ const server = createServer(app);
 server.timeout = parseInt(process.env.HTTP_SERVER_TIMEOUT_MS || '180000', 10);
 server.headersTimeout = parseInt(process.env.HTTP_HEADERS_TIMEOUT_MS || '185000', 10);
 server.requestTimeout = parseInt(process.env.HTTP_REQUEST_TIMEOUT_MS || '180000', 10);
+
+// Requests being answered right now, so a deploy can let them finish.
+let inFlight = 0;
+server.on('request', (req, res) => {
+  inFlight += 1;
+  res.once('close', () => {
+    inFlight -= 1;
+  });
+});
 
 // Create Socket.io server
 const io = new Server(server, {
@@ -285,8 +294,13 @@ io.on('connection', (socket) => {
         try {
           const Ride2 = (await import('./models/Ride.js')).default;
           const { flagRideAsStaleTimeout } = await import('./services/staleTripService.js');
-          const r = await Ride2.findById(rideId).select('_id status rider driver flag statusHistory updatedAt startedAt');
+          const r = await Ride2.findById(rideId).select('_id status rider driver flag lastDriverLocationAt');
           if (!r || r.status !== 'in-progress') return;
+          // Reconnected, possibly to another server copy, which cleared the flag.
+          if (r.flag !== 'driver_offline_during_trip') return;
+          // The socket closes when the driver switches to a navigation app, but GPS keeps arriving. If that stops too,
+          // the stale trip sweep flags the ride.
+          if (r.lastDriverLocationAt && Date.now() - r.lastDriverLocationAt.getTime() < 5 * 60 * 1000) return;
           // Treat as stale (timeout) for ops review (do NOT auto-complete)
           await flagRideAsStaleTimeout(r);
         } catch (err) {
@@ -519,19 +533,21 @@ const startServer = async () => {
       redisOk = await ensureRedisConnected();
       if (!redisOk) {
         logger.warn(
-          'Redis unavailable — distributed rate limits fall back to per-process memory; OTP requires a working Redis when REDIS_URL or REDIS_HOST is set'
+          'Redis unavailable — rate limits count in memory until it connects; OTP requires a working Redis when REDIS_URL or REDIS_HOST is set'
         );
       }
     } else {
       logger.info('Redis not configured, skipping cache initialization');
     }
 
-    process.env.USE_REDIS_RATE_LIMIT_STORE =
-      process.env.NODE_ENV === 'test'
-        ? 'false'
-        : redisOk && isRedisConfigured()
-          ? 'true'
-          : 'false';
+    if (process.env.SOCKET_CLUSTER === 'true') {
+      if (redisOk) {
+        const { useSocketCluster } = await import('./config/socketCluster.js');
+        await useSocketCluster(io, getRedisClient());
+      } else {
+        logger.error('SOCKET_CLUSTER=true needs Redis: live messages will not reach users on other server copies');
+      }
+    }
 
     initRateLimiters();
     const { default: routes } = await import('./routes/index.js');
@@ -558,7 +574,7 @@ const startServer = async () => {
     app.use(errorHandler);
 
     logger.info(
-      `Rate limiting store: ${process.env.USE_REDIS_RATE_LIMIT_STORE === 'true' ? 'Redis' : 'in-memory'}`
+      `Rate limiting store: ${isRedisConfigured() ? 'Redis' : 'in-memory'}`
     );
 
     // Start server; if preferred port is in use, try next port (8001, 8002, ...)
@@ -644,10 +660,9 @@ startServer();
  *     - Hard watchdog: if cleanup isn't done in 7 s, force exit(0). Docker
  *       Swarm's default StopGracePeriod is 10 s; bailing at 7 s gives us a
  *       margin before SIGKILL turns into a confusing exit 137.
- *     - Run server.close() in parallel with disconnects rather than nesting
- *       them. We don't need to wait for in-flight requests to drain before
- *       releasing DB/Redis handles — those operations are independent and
- *       the OS will reap sockets on process death anyway.
+ *     - Give requests in progress up to 4 s to finish before releasing the
+ *       DB/Redis handles. Dropping those first failed every request that was
+ *       running during a deploy, payments and "End trip" included.
  *     - **Exit 0 on cleanup errors.** A failed disconnect on the way down
  *       is forensic info, not a fatality. Returning 1 makes Swarm log the
  *       task as "Failed", which mis-attributes scheduled restarts as
@@ -718,8 +733,16 @@ async function gracefulShutdown(signal) {
   // new connections immediately, which is the part we actually need.
   try {
     server.close();
+    server.closeIdleConnections?.();
   } catch (err) {
     writeSyncStderr('shutdown', { signal, phase: 'server.close-threw', message: err?.message });
+  }
+
+  const drainUntil = Date.now() + 4000;
+  while (inFlight > 0 && Date.now() < drainUntil) {
+    await new Promise((resolve) => {
+      setTimeout(resolve, 50);
+    });
   }
 
   // Disconnect DB and Redis in parallel. Both helpers already swallow their

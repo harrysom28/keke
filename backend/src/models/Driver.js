@@ -318,7 +318,8 @@ driverSchema.statics.findNearbyAvailable = async function (
   latitude,
   longitude,
   maxDistanceKm = 15,
-  vehicleTypeId = null
+  vehicleTypeId = null,
+  excludeDriverIds = []
 ) {
   const logger = (await import('../utils/logger.js')).default;
   // Only drivers with a fresh real fix are matchable. The Online toggle itself
@@ -351,6 +352,11 @@ driverSchema.statics.findNearbyAvailable = async function (
 
     if (vehicleTypeId) {
       filter['vehicleDetails.vehicleType'] = new mongoose.Types.ObjectId(vehicleTypeId);
+    }
+
+    // Exclude in the query, not after it: the limit below would otherwise be used up by drivers already asked.
+    if (excludeDriverIds?.length) {
+      filter._id = { $nin: excludeDriverIds };
     }
 
     const drivers = await this.find(filter)

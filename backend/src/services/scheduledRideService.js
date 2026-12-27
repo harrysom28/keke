@@ -3,6 +3,7 @@ import logger from '../utils/logger.js';
 import rideMatchingService from './rideMatchingService.js';
 import notificationService from './notificationService.js';
 import { dispatchRide, notifyNoDriverFound } from './driverNotificationService.js';
+import { runExclusive } from './jobLease.js';
 import { SCHEDULED_DISPATCH_LEAD_MS } from '../utils/scheduledRide.js';
 
 /**
@@ -21,7 +22,9 @@ class ScheduledRideService {
   start() {
     // Check for scheduled rides every minute
     this.intervalId = setInterval(() => {
-      this.processScheduledRides();
+      runExclusive('scheduled-rides', 54_000, () => this.processScheduledRides()).catch((err) =>
+        logger.error(`Scheduled ride tick failed: ${err.message}`)
+      );
     }, 60000); // 1 minute
 
     logger.info('Scheduled ride service started');
@@ -141,16 +144,21 @@ class ScheduledRideService {
               })();
             });
           } else {
-            // Re-fetch as document (lean() returns plain object - no .save())
-            const rideDoc = await Ride.findById(ride._id);
-            if (rideDoc) {
-              rideDoc.status = 'no-driver-found';
-              rideDoc.statusHistory.push({
-                status: 'no-driver-found',
-                timestamp: new Date(),
-                note: 'No driver found for scheduled ride',
-              });
-              await rideDoc.save();
+            // Only if it is still waiting: a driver may have accepted while we were searching.
+            const closed = await Ride.findOneAndUpdate(
+              { _id: ride._id, driver: null, status: { $in: ['requested', 'searching', 'scheduled'] } },
+              {
+                $set: { status: 'no-driver-found' },
+                $push: {
+                  statusHistory: {
+                    status: 'no-driver-found',
+                    timestamp: new Date(),
+                    note: 'No driver found for scheduled ride',
+                  },
+                },
+              }
+            );
+            if (closed) {
 
               const deviceToken = ride.rider?.deviceToken;
               if (deviceToken) {

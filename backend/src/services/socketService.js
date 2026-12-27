@@ -36,9 +36,9 @@ class SocketService {
     const SOCKET_ONLINE_TIME_MS = 8000;
     const PUSHER_ONLINE_TIME_MS = 5 * 60_000;
 
-    const buildPayloads = async () => {
+    const buildPayloads = async (filter = {}) => {
       const Driver = (await import('../models/Driver.js')).default;
-      const drivers = await Driver.find({ isOnline: true })
+      const drivers = await Driver.find({ isOnline: true, ...filter })
         .select('todayOnlineMs onlineSessionStartedAt user')
         .populate('user', '_id')
         .lean();
@@ -58,7 +58,13 @@ class SocketService {
     const socketTick = async () => {
       if (!this.io) return;
       try {
-        for (const { id, uid, payload } of await buildPayloads()) {
+        // Only drivers connected to this server. Loading every online driver each time grows with the whole fleet.
+        const connected = [];
+        for (const socket of this.io.sockets?.sockets?.values?.() ?? []) {
+          if (socket.driverId) connected.push(socket.driverId);
+        }
+        if (!connected.length) return;
+        for (const { id, uid, payload } of await buildPayloads({ user: { $in: connected } })) {
           this.io.to(`driver:${id}`).emit('ONLINE_TIME_UPDATE', payload);
           if (uid) this.io.to(`user:${uid}`).emit('ONLINE_TIME_UPDATE', payload);
         }

@@ -60,6 +60,11 @@ async function ensureRedisForOtp() {
       );
     }
   }
+  if (!client.isReady) {
+    throw new ValidationError(
+      'Verification service is temporarily unavailable. Please try again in a few minutes.'
+    );
+  }
   return client;
 }
 

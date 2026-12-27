@@ -5,7 +5,7 @@
  */
 
 import mongoose from 'mongoose';
-import { getRedisClient } from '../config/redis.js';
+import { getRedisClient, withRedisTimeout } from '../config/redis.js';
 import Driver from '../models/Driver.js';
 import logger from '../utils/logger.js';
 import { isUsableLatLng } from '../utils/dropoffProximity.js';
@@ -29,13 +29,13 @@ export async function updateDriverLocation(driverId, longitude, latitude, addres
   try {
     const lng = Number(longitude);
     const lat = Number(latitude);
-    await client.geoAdd(DRIVER_LOCATIONS_KEY, {
+    const detailKey = `${DRIVER_LOC_DETAIL_PREFIX}${driverId}`;
+    const geo = client.geoAdd(DRIVER_LOCATIONS_KEY, {
       longitude: lng,
       latitude: lat,
       member: driverId.toString(),
     });
-    const detailKey = `${DRIVER_LOC_DETAIL_PREFIX}${driverId}`;
-    await client
+    const detail = client
       .setEx(
         detailKey,
         DRIVER_LOC_DETAIL_TTL_SEC,
@@ -47,6 +47,7 @@ export async function updateDriverLocation(driverId, longitude, latitude, addres
         })
       )
       .catch(() => {});
+    await withRedisTimeout(Promise.all([geo, detail]));
     return true;
   } catch (err) {
     logger.error('GEOADD failed', { driverId, error: err.message });
@@ -66,6 +67,7 @@ export function persistDriverLocationMongo(driverId, longitude, latitude, addres
     'currentLocation.type': 'Point',
     'currentLocation.coordinates': [lng, lat],
     'currentLocation.lastUpdated': new Date(),
+    lastActiveAt: new Date(),
   };
   if (address != null && String(address).trim() !== '') {
     $set['currentLocation.address'] = address;
@@ -84,7 +86,7 @@ export function persistDriverLocationMongo(driverId, longitude, latitude, addres
   if (fix) {
     $set['currentLocation.lastRealFixAt'] = fix.capturedAt;
   }
-  return Driver.findByIdAndUpdate(driverId, { $set }, { new: false }).exec();
+  return Driver.updateOne({ _id: driverId }, { $set }).exec();
 }
 
 /**

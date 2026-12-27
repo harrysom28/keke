@@ -51,10 +51,15 @@ export const protect = asyncHandler(async (req, res, next) => {
     }
 
     const decoded = verifyAccessToken(token);
-    const user = await loadActiveUserFromDecoded(decoded);
+    // optionalAuth runs first on every /api request and has already loaded this user for the same token.
+    const user =
+      req.authenticatedToken === token && req.user
+        ? req.user
+        : await loadActiveUserFromDecoded(decoded);
 
     req.user = user;
     req.userId = user._id;
+    req.authenticatedToken = token;
     next();
   } catch (error) {
     if (error.isOperational) {
@@ -150,6 +155,7 @@ export const optionalAuth = asyncHandler(async (req, res, next) => {
       if (user && user.isActive) {
         req.user = user;
         req.userId = user._id;
+        req.authenticatedToken = token;
       }
     } catch (error) {
       // Silently fail for optional auth

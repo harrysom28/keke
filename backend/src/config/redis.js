@@ -12,11 +12,21 @@ export function isRedisConfigured() {
 
 const socketOpts = {
   connectTimeout: 5000,
-  reconnectStrategy: (retries) => {
-    if (retries > 10) return new Error('Redis max retries reached');
-    return Math.min(retries * 100, 3000);
-  },
+  // Keep trying. Giving up would leave the API without Redis until someone restarts it.
+  reconnectStrategy: (retries) => Math.min((retries + 1) * 100, 3000),
 };
+
+/** Longest a request waits for Redis before carrying on without it. */
+export const REDIS_TIMEOUT_MS = parseInt(process.env.REDIS_TIMEOUT_MS || '1000', 10);
+
+/** Reject when Redis accepts a command but never answers (for example a dropped network link). */
+export function withRedisTimeout(promise, ms = REDIS_TIMEOUT_MS) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`Redis did not answer in ${ms}ms`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
 
 /**
  * Create Redis client (does not connect — call ensureRedisConnected from server startup).
@@ -68,6 +78,8 @@ export const createRedisClient = () => {
         clientOptions.password = password;
       }
     }
+    // Without this, commands sent while Redis is down wait for it to come back, and so does every API request.
+    clientOptions.disableOfflineQueue = true;
     client = redis.createClient(clientOptions);
 
     client.on('connect', () => {
@@ -106,16 +118,13 @@ export async function ensureRedisConnected() {
   }
   try {
     if (!c.isOpen) {
-      await c.connect();
+      // Start without Redis if it is slow to answer. The client keeps connecting in the background.
+      await withRedisTimeout(c.connect(), 8000);
     }
     logger.info('Redis ready');
     return true;
   } catch (err) {
     logger.warn(`Redis connection failed: ${err.message}`);
-    try {
-      await c.quit().catch(() => {});
-    } catch (_) {}
-    client = null;
     return false;
   }
 }
@@ -136,8 +145,9 @@ export const getRedisClient = () => {
  */
 export const closeRedisConnection = async () => {
   if (client) {
-    await client.quit().catch(() => {});
+    const closing = client;
     client = null;
+    await (closing.isReady ? closing.quit() : closing.disconnect()).catch(() => {});
     logger.info('Redis connection closed');
   }
 };

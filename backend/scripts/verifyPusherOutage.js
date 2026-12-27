@@ -333,7 +333,7 @@ console.log('\nD. Pusher returning 403 for everything: ride flow, stale-trip job
   eq(await Message.countDocuments({ ride: ride._id }), 2, '... both messages are stored');
 
   // driver GPS ping while on the trip (the highest-frequency Pusher path), including the "approaching destination" push
-  const ping = await call(driverCtl.updateLocation, { user: { _id: driver.user }, body: { latitude: 6.4005, longitude: 7.6, heading: 90 } });
+  const ping = await call(driverCtl.updateLocation, { user: { _id: driver.user, role: 'driver' }, body: { latitude: 6.4005, longitude: 7.6, heading: 90 } });
   check(!ping.error && ping.status === 200, `driver location update succeeds${errMsg(ping)}`);
 
   const completed = await call(driverCtl.completeRide, dReq({ rideId: ride._id.toString(), dropoff_flow: 2, location: { lat: 6.4005, lng: 7.6, accuracy: 10, capturedAt: Date.now(), mocked: false } }));
