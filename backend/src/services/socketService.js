@@ -1,7 +1,7 @@
 import logger from '../utils/logger.js';
 import { mapRideStatusForClientApi, getLifecycleStatus } from '../utils/rideStatus.js';
 import { formatOnlineDurationMs } from '../utils/driverOnlineTime.js';
-import { safeTrigger } from './pusherService.js';
+import { getOccupiedChannels, safeTrigger } from './pusherService.js';
 
 /**
  * Socket.io service for real-time events
@@ -20,11 +20,10 @@ class SocketService {
    * mobile app does not use this path for the dashboard label (it only listens
    * on Pusher `private-driver-{id}`), but other socket clients may.
    *
-   * Pusher: every PUSHER_ONLINE_TIME_MS (60s). Cutting this from 8s → 60s is the
-   * bulk of the volume save (~450 → ~60 messages/driver/hour). Without a client
-   * ticker the home-screen label (`driverTimeOnlineFromPusher`) will hold the
-   * last string for up to 60s and then jump; that is the trade-off until an app
-   * release can count up from `onlineSessionStartedAt` locally.
+   * Pusher: every PUSHER_ONLINE_TIME_MS (5 min), and only to drivers whose app is connected. `isOnline` stays true
+   * after the app is closed (on purpose, see driverAvailabilityService), so publishing to every online driver
+   * each minute used 1,440 messages a day per driver with nobody listening, and exhausted the Pusher quota.
+   * The home-screen label holds its last value in between.
    */
   startOnlineTimeBroadcast() {
     if (this._onlineTimeInterval) {
@@ -35,7 +34,7 @@ class SocketService {
     }
 
     const SOCKET_ONLINE_TIME_MS = 8000;
-    const PUSHER_ONLINE_TIME_MS = 60_000;
+    const PUSHER_ONLINE_TIME_MS = 5 * 60_000;
 
     const buildPayloads = async () => {
       const Driver = (await import('../models/Driver.js')).default;
@@ -70,8 +69,11 @@ class SocketService {
 
     const pusherTick = async () => {
       try {
+        const occupied = await getOccupiedChannels('private-driver-');
+        if (!occupied.size) return;
         for (const { id, payload } of await buildPayloads()) {
-          void safeTrigger(`private-driver-${id}`, 'ONLINE_TIME_UPDATE', payload);
+          const channel = `private-driver-${id}`;
+          if (occupied.has(channel)) void safeTrigger(channel, 'ONLINE_TIME_UPDATE', payload);
         }
       } catch (err) {
         logger.warn(`Online time Pusher broadcast tick failed: ${err.message}`);

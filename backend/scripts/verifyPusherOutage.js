@@ -7,7 +7,7 @@
  * What it proves:
  *   A. safeTrigger(): never rejects, no-op when Pusher is not configured, rate-limited warn logging, bounded time.
  *   B. Static guards: no bare `.trigger(` outside safeTrigger; no dead `private.user-` / `private.driver-`
- *      channel emits; ONLINE_TIME_UPDATE uses socket 8s + Pusher 60s.
+ *      channel emits; ONLINE_TIME_UPDATE uses socket 8s + Pusher 5 min, connected drivers only.
  *   C. A real Node process with the production logger + utils/errors.js handlers survives an unhandledRejection AND an
  *      uncaughtException (regression guard for winston `exitOnError`, the thing that actually called process.exit(1)).
  *   D. With pusher.trigger mocked to reject with a 403 RequestError (exactly what Pusher returns):
@@ -219,7 +219,8 @@ console.log('\nB. static guards: safeTrigger-only, no dead channels, ONLINE_TIME
 
   const socketSrc = readFileSync(path.join(srcDir, 'services/socketService.js'), 'utf8');
   check(/SOCKET_ONLINE_TIME_MS\s*=\s*8000/.test(socketSrc), 'ONLINE_TIME socket interval is 8000 ms');
-  check(/PUSHER_ONLINE_TIME_MS\s*=\s*60_000/.test(socketSrc), 'ONLINE_TIME Pusher interval is 60_000 ms');
+  check(/PUSHER_ONLINE_TIME_MS\s*=\s*5 \* 60_000/.test(socketSrc), 'ONLINE_TIME Pusher interval is 5 minutes');
+  check(/occupied\.has\(channel\)/.test(socketSrc), 'ONLINE_TIME goes only to connected drivers');
   check(/setInterval\(socketTick,\s*SOCKET_ONLINE_TIME_MS\)/.test(socketSrc), 'socket tick uses SOCKET_ONLINE_TIME_MS');
   check(/setInterval\(pusherTick,\s*PUSHER_ONLINE_TIME_MS\)/.test(socketSrc), 'pusher tick uses PUSHER_ONLINE_TIME_MS');
 
