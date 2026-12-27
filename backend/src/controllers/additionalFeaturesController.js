@@ -4,10 +4,11 @@ import Promocode from '../models/Promocode.js';
 import Review from '../models/Review.js';
 import Driver from '../models/Driver.js';
 import AdminSettings from '../models/AdminSettings.js';
-import { NotFoundError, ValidationError, ConflictError } from '../utils/errors.js';
+import { AppError, NotFoundError, ValidationError, ConflictError } from '../utils/errors.js';
 import { asyncHandler } from '../utils/errors.js';
 import logger from '../utils/logger.js';
 import { normalizePhone, phonesMatch } from '../utils/phone.js';
+import { isRideParticipant } from '../utils/rideParticipants.js';
 import { resolvePromoCodeForRide } from '../services/promoCodeService.js';
 import { createRequestedRide } from './rideController.js';
 import { creditRiderBalance } from '../services/riderBalanceService.js';
@@ -197,7 +198,7 @@ export const deleteEmergencyContact = asyncHandler(async (req, res) => {
  */
 export const sendEmergencyMessage = asyncHandler(async (req, res) => {
   const userId = req.user._id;
-  const { message, rideId } = req.body;
+  const { message, rideId, live_location: liveLocation } = req.body;
 
   const user = await User.findById(userId);
   if (!user) {
@@ -220,7 +221,8 @@ export const sendEmergencyMessage = asyncHandler(async (req, res) => {
       })
       .populate('rider', 'name phone');
     
-    if (ride) {
+    // Only the sender's own ride: this text includes the driver's name and phone number.
+    if (await isRideParticipant(ride, { _id: userId })) {
       rideInfo = {
         ride_id: ride._id.toString(),
         pickup: ride.pickupLocation.address,
@@ -239,39 +241,47 @@ export const sendEmergencyMessage = asyncHandler(async (req, res) => {
   let pushSent = 0;
 
   // Prepare emergency message
-  const locationInfo = user.currentLocation
-    ? `Location: ${user.currentLocation.address || `Lat: ${user.currentLocation.coordinates[1]}, Lng: ${user.currentLocation.coordinates[0]}`}`
-    : 'Location: Not available';
-  
+  const [lng, lat] = user.currentLocation?.coordinates || [];
+  const lastKnown =
+    user.currentLocation?.address || (lat || lng ? `Lat: ${lat}, Lng: ${lng}` : null) ||
+    (typeof liveLocation === 'string' && liveLocation.trim().slice(0, 200));
+  const locationInfo = `Location: ${lastKnown || 'Not available'}`;
+
   const emergencyMessage = `🚨 EMERGENCY ALERT 🚨\n\n${message || 'I need help!'}\n\n${locationInfo}${rideInfo ? `\n\nRide Info:\nPickup: ${rideInfo.pickup}\nDropoff: ${rideInfo.dropoff}${rideInfo.driver ? `\nDriver: ${rideInfo.driver.name} (${rideInfo.driver.phone})` : ''}` : ''}\n\nSent from Keke Ride App`;
 
-  // Send SMS to emergency contacts
-  for (const contact of emergencyContacts) {
-    if (contact.phone) {
-      try {
-        const smsResult = await sendSMS(contact.phone, emergencyMessage);
-        if (smsResult) {
-          smsSent++;
-          logger.info(`Emergency SMS sent to ${contact.phone}`);
-        }
-      } catch (error) {
-        logger.error(`Failed to send SMS to ${contact.phone}: ${error.message}`);
-      }
-    }
-  }
+  // Stored as a plain phone string; older records may hold { phone }.
+  const police = user.policeEmergencyContact;
+  const policePhone = (typeof police === 'string' ? police : police?.phone || '').trim();
 
-  // Send SMS to police emergency contact
-  if (user.policeEmergencyContact && user.policeEmergencyContact.phone) {
+  const deliver = async (phone, text) => {
     try {
-      const policeMessage = `🚨 POLICE EMERGENCY ALERT 🚨\n\nUser: ${user.name || 'Unknown'} (${user.phone || 'N/A'})\n${emergencyMessage}`;
-      const smsResult = await sendSMS(user.policeEmergencyContact.phone, policeMessage);
-      if (smsResult) {
-        smsSent++;
-        logger.info(`Emergency SMS sent to police: ${user.policeEmergencyContact.phone}`);
-      }
+      const ok = !!(await sendSMS(phone, text));
+      if (!ok) logger.error(`Emergency SMS not accepted for ${phone}`);
+      return ok;
     } catch (error) {
-      logger.error(`Failed to send SMS to police: ${error.message}`);
+      logger.error(`Failed to send emergency SMS to ${phone}: ${error.message}`);
+      return false;
     }
+  };
+
+  // All at once: nobody should wait for someone else's slow SMS.
+  const contactPhones = emergencyContacts.map((c) => c.phone).filter(Boolean);
+  const [policeNotified, ...contactResults] = await Promise.all([
+    policePhone
+      ? deliver(
+          policePhone,
+          `🚨 POLICE EMERGENCY ALERT 🚨\n\nUser: ${user.name || 'Unknown'} (${user.phone || 'N/A'})\n${emergencyMessage}`
+        )
+      : false,
+    ...contactPhones.map((phone) => deliver(phone, emergencyMessage)),
+  ]);
+  const contactsNotified = contactResults.filter(Boolean).length;
+  smsSent = contactsNotified + (policeNotified ? 1 : 0);
+
+  // Never tell someone in danger that help was alerted when nobody was.
+  if (smsSent === 0) {
+    logger.error(`EMERGENCY message for user ${userId} reached nobody`);
+    throw new AppError('We could not send your emergency message. Please call 112 now.', 500);
   }
 
   // Send push notification to emergency contacts (if they have device tokens)
@@ -307,8 +317,8 @@ export const sendEmergencyMessage = asyncHandler(async (req, res) => {
     status: 'success',
     message: 'Emergency message sent successfully',
     data: {
-      sent_to: emergencyContacts.length,
-      police_notified: !!user.policeEmergencyContact,
+      sent_to: contactsNotified,
+      police_notified: policeNotified,
     },
   });
 });

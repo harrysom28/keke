@@ -832,7 +832,8 @@ export const cancelRide = asyncHandler(async (req, res) => {
         riderId,
         driverUserId,
         fareAmount,
-        cancellationScenario
+        cancellationScenario,
+        { riderPenalty: cancellationFee }
       );
       escrowSettled = !escrowResult?.skipped;
       if (escrowResult?.skipped && cancellationFee > 0) {
@@ -1438,7 +1439,7 @@ export const getDriverLocation = asyncHandler(async (req, res) => {
   }
 
   const driver = ride.driver;
-  if (!driver || !driver.currentLocation) {
+  if (driver?.currentLocation?.coordinates?.length !== 2) {
     return res.json({
       status: 'success',
       data: {
@@ -1665,7 +1666,7 @@ export const forceCompleteRide = asyncHandler(async (req, res) => {
   const { rideId } = req.params;
   const { reportIssue } = req.body || {};
 
-  const ride = await Ride.findById(rideId).populate('rider', 'name phone profileImage rating').lean(false);
+  let ride = await Ride.findById(rideId).populate('rider', 'name phone profileImage rating').lean(false);
   if (!ride) throw new NotFoundError('Ride');
 
   if (ride.rider?._id?.toString() !== riderId.toString()) {
@@ -1692,26 +1693,32 @@ export const forceCompleteRide = asyncHandler(async (req, res) => {
   // Fare "lock": use the last known/recorded fare on the ride doc (do not recompute at request time).
   const lockedFare = Number(ride?.fare?.totalFare || 0);
 
+  // Transition ride to completed (non-normal completion). One conditional update, so this and the driver ending the
+  // trip at the same moment cannot both complete it and both run the payment step.
+  const completedAt = new Date();
+  const claim = await Ride.updateOne(
+    { _id: ride._id, status: 'in-progress' },
+    {
+      $set: {
+        status: 'completed',
+        completed_by: 'rider',
+        completion_reason: 'force',
+        flag: 'driver_not_ended',
+        dropOffCompleted: true,
+        completedAt,
+      },
+      $push: {
+        statusHistory: { status: 'completed', timestamp: completedAt, note: 'Ride force-completed by rider' },
+      },
+    }
+  );
+  if (claim.modifiedCount !== 1) {
+    throw new ConflictError('Ride is not in progress');
+  }
+  ride = await Ride.findById(ride._id).populate('rider', 'name phone profileImage rating');
+
   // Stop any active meters/automation for this ride
   stopRideAutomationTimers(rideId);
-
-  // Transition ride to completed (non-normal completion)
-  ride.status = 'completed';
-  ride.completed_by = 'rider';
-  ride.completion_reason = 'force';
-  ride.flag = 'driver_not_ended';
-  ride.dropOffCompleted = true;
-  ride.completedAt = new Date();
-  ride.statusHistory.push({
-    status: 'completed',
-    timestamp: new Date(),
-    note: 'Ride force-completed by rider',
-  });
-  // Ensure fare remains locked (no recompute)
-  ride.fare = ride.fare || {};
-  ride.fare.totalFare = lockedFare;
-
-  await ride.save();
 
   // Audit log (immutable)
   await logRideAudit({

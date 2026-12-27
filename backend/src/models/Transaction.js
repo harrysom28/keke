@@ -31,6 +31,7 @@ const transactionSchema = new mongoose.Schema(
         'promo_subsidy',
         'clawback_accrued',
         'clawback_swept',
+        'change_debit',
       ],
       required: true,
     },

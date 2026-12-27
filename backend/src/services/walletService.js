@@ -99,6 +99,9 @@ async function getOrCreateWallet(driverId, currency = 'NGN') {
  * Older credits may still sit in pendingCredits until the release cron drains
  * them; new credits are not added there.
  *
+ * Exactly once per ride: the ledger row is written FIRST under an id derived from the ride, and the unique index on
+ * transactionId rejects a second one, so a retry or a concurrent completion cannot pay twice.
+ *
  * After the credit lands, outstanding debt is collected in this order:
  * 1. commissionOwed — routine cash-ride commission, usually the smaller amount
  * 2. clawbackOwed — recovery of a refund on a ride this driver was already paid
@@ -120,36 +123,56 @@ async function creditRideEarning(driverId, driverNetAmount, commissionAmount, ri
   if (!wallet) throw new Error('Wallet not found');
   const balanceBefore = Number(wallet.availableBalance) || 0;
 
-  wallet = await DriverWallet.findOneAndUpdate(
-    { driverId },
-    {
-      $inc: {
-        availableBalance: driverNetAmount,
-        totalEarned: driverNetAmount,
-        todayEarnings: driverNetAmount,
-      },
-    },
-    { new: true, ...opts }
-  );
-  if (!wallet) throw new Error('Wallet not found');
+  // Rows written before ids were derived from the ride carry a random id, so look for those too.
+  const dup = rideId
+    ? await Transaction.findOne({ rideId, driverId, type: 'ride_earning' }).session(session || null).lean()
+    : null;
+  if (dup) {
+    logger.warn(`creditRideEarning: ride ${rideId} was already credited to driver ${driverId}`);
+    return { wallet, rideEarningTxnId: dup.transactionId, duplicate: true };
+  }
 
-  const rideEarningTxnId = generateTransactionId('RE');
-  await Transaction.create(
-    [
+  const rideEarningTxnId = rideId ? `RE-${rideId}-${driverId}` : generateTransactionId('RE');
+  try {
+    await Transaction.create(
+      [
+        {
+          transactionId: rideEarningTxnId,
+          rideId,
+          driverId,
+          type: 'ride_earning',
+          amount: driverNetAmount,
+          currency,
+          balanceBefore,
+          balanceAfter: balanceBefore + driverNetAmount,
+          metadata: { rideId: rideId?.toString(), pending: false },
+        },
+      ],
+      opts
+    );
+  } catch (err) {
+    if (err?.code === 11000) return { wallet, rideEarningTxnId, duplicate: true };
+    throw err;
+  }
+
+  try {
+    wallet = await DriverWallet.findOneAndUpdate(
+      { driverId },
       {
-        transactionId: rideEarningTxnId,
-        rideId,
-        driverId,
-        type: 'ride_earning',
-        amount: driverNetAmount,
-        currency,
-        balanceBefore,
-        balanceAfter: balanceBefore + driverNetAmount,
-        metadata: { rideId: rideId?.toString(), pending: false },
+        $inc: {
+          availableBalance: driverNetAmount,
+          totalEarned: driverNetAmount,
+          todayEarnings: driverNetAmount,
+        },
       },
-    ],
-    opts
-  );
+      { new: true, ...opts }
+    );
+    if (!wallet) throw new Error('Wallet not found');
+  } catch (err) {
+    // No money moved: remove the row so a retry is not mistaken for a duplicate.
+    await Transaction.deleteOne({ transactionId: rideEarningTxnId }, opts).catch(() => {});
+    throw err;
+  }
 
   if (commissionAmount > 0) {
     const commissionTxnId = generateTransactionId('COM');
@@ -438,13 +461,23 @@ async function releasePendingForDriver(driverId, session = null) {
   if (toRelease.length === 0) return { released: 0 };
 
   const totalRelease = toRelease.reduce((s, c) => s + c.amount, 0);
-  const balanceBefore = wallet.availableBalance;
-  const balanceAfter = balanceBefore + totalRelease;
 
-  wallet.availableBalance = balanceAfter;
-  wallet.pendingBalance -= totalRelease;
-  wallet.pendingCredits = wallet.pendingCredits.filter((c) => c.availableAt > now);
-  await wallet.save(opts);
+  // Relative update, and only if no other release got there first. Writing back the balances read above would erase
+  // an earning or payout that landed in between.
+  const updated = await DriverWallet.findOneAndUpdate(
+    { driverId, pendingBalance: wallet.pendingBalance, pendingCredits: { $size: wallet.pendingCredits.length } },
+    {
+      $inc: {
+        availableBalance: totalRelease,
+        pendingBalance: -Math.min(totalRelease, Number(wallet.pendingBalance) || 0),
+      },
+      $pull: { pendingCredits: { availableAt: { $lte: now } } },
+    },
+    { new: true, ...opts }
+  );
+  if (!updated) return { released: 0 };
+  const balanceAfter = updated.availableBalance;
+  const balanceBefore = balanceAfter - totalRelease;
 
   const txnId = generateTransactionId('REL');
   await Transaction.create(
@@ -488,8 +521,30 @@ async function releaseAllPendingBalances() {
 }
 
 /**
+ * Match a wallet only while `amount` is withdrawable (available minus commission and clawback debt), so the check and
+ * the debit are one atomic step.
+ */
+function withdrawableAtLeast(driverId, amount) {
+  return {
+    driverId,
+    availableBalance: { $gte: amount },
+    $expr: {
+      $gte: [
+        {
+          $subtract: [
+            '$availableBalance',
+            { $add: [{ $ifNull: ['$commissionOwed', 0] }, { $ifNull: ['$clawbackOwed', 0] }] },
+          ],
+        },
+        amount,
+      ],
+    },
+  };
+}
+
+/**
  * Debit available balance for payout. Call only when payout is approved.
- * Audit trail first: creates withdrawal transaction record, then atomically updates balance.
+ * The balance moves first; if the ledger row cannot be written the debit is undone.
  */
 async function debitForPayout(driverId, amount, reference, session = null) {
   if (amount <= 0) throw new Error('Payout amount must be positive');
@@ -500,44 +555,81 @@ async function debitForPayout(driverId, amount, reference, session = null) {
 
   await releasePendingForDriver(driverId, session);
 
-  const walletRefreshed = await DriverWallet.findOne({ driverId }).session(session || null);
   // Funds earmarked for outstanding commission debt are not withdrawable.
-  if (getWithdrawableBalance(walletRefreshed) < amount) {
-    throw new Error('Insufficient withdrawable balance (commission owed reserved)');
-  }
-
-  const balanceBefore = walletRefreshed.availableBalance;
-  const balanceAfter = balanceBefore - amount;
-  const txnId = generateTransactionId('WTH');
-
-  // Audit trail first: create transaction record before modifying balance
-  await Transaction.create(
-    [
-      {
-        transactionId: txnId,
-        driverId,
-        type: 'withdrawal',
-        amount: -amount,
-        currency: walletRefreshed.currency,
-        balanceBefore,
-        balanceAfter,
-        metadata: { reference },
-      },
-    ],
-    opts
-  );
-
-  // Atomic balance update
   const updated = await DriverWallet.findOneAndUpdate(
-    { driverId, availableBalance: { $gte: amount } },
+    withdrawableAtLeast(driverId, amount),
     { $inc: { availableBalance: -amount, totalWithdrawn: amount } },
     { new: true, ...opts }
   );
   if (!updated) {
-    throw new Error('Payout balance update failed (concurrent modification or insufficient balance)');
+    throw new Error('Insufficient withdrawable balance (commission owed reserved)');
+  }
+
+  const txnId = generateTransactionId('WTH');
+  try {
+    await Transaction.create(
+      [
+        {
+          transactionId: txnId,
+          driverId,
+          type: 'withdrawal',
+          amount: -amount,
+          currency: updated.currency,
+          balanceBefore: updated.availableBalance + amount,
+          balanceAfter: updated.availableBalance,
+          metadata: { reference },
+        },
+      ],
+      opts
+    );
+  } catch (err) {
+    await DriverWallet.updateOne(
+      { driverId },
+      { $inc: { availableBalance: amount, totalWithdrawn: -amount } },
+      opts
+    );
+    throw err;
   }
 
   return { wallet: updated, transactionId: txnId };
+}
+
+/**
+ * Take the change a driver kept from a cash ride out of their wallet, so it can be given to the rider. The platform
+ * never funds it. Returns null when the driver cannot cover it. The caller claims the ride first (once per ride).
+ */
+async function debitChangeFromDriver(driverId, amount, rideId) {
+  if (!(amount > 0)) throw new Error('Change amount must be positive');
+  const updated = await DriverWallet.findOneAndUpdate(
+    withdrawableAtLeast(driverId, amount),
+    { $inc: { availableBalance: -amount } },
+    { new: true }
+  );
+  if (!updated) return null;
+  const transactionId = generateTransactionId('CHG');
+  try {
+    await Transaction.create({
+      transactionId,
+      rideId,
+      driverId,
+      type: 'change_debit',
+      amount: -amount,
+      currency: updated.currency,
+      balanceBefore: updated.availableBalance + amount,
+      balanceAfter: updated.availableBalance,
+      metadata: { rideId: rideId?.toString(), source: 'cash_change' },
+    });
+  } catch (err) {
+    await DriverWallet.updateOne({ driverId }, { $inc: { availableBalance: amount } });
+    throw err;
+  }
+  return { wallet: updated, transactionId };
+}
+
+/** Undo debitChangeFromDriver when the rider could not be credited. */
+async function undoChangeDebit(driverId, amount, transactionId) {
+  await DriverWallet.updateOne({ driverId }, { $inc: { availableBalance: amount } });
+  await Transaction.deleteOne({ transactionId });
 }
 
 /**
@@ -779,6 +871,8 @@ export {
   releasePendingForDriver,
   releaseAllPendingBalances,
   debitForPayout,
+  debitChangeFromDriver,
+  undoChangeDebit,
   creditWithdrawalRejection,
   debitRefund,
   PENDING_HOURS,

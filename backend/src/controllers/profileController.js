@@ -140,6 +140,13 @@ export const changePassword = asyncHandler(async (req, res) => {
   user.password = newPassword;
   await user.save();
 
+  // Sign out other devices. Old app builds do not send a device id here, so fall back to the last one that logged in.
+  const currentDeviceId = req.headers['x-device-id'] || req.body.device_id || user.deviceId;
+  if (currentDeviceId) {
+    const { revokeOtherSessions } = await import('../services/sessionService.js');
+    await revokeOtherSessions(userId, String(currentDeviceId));
+  }
+
   logger.info(`Password changed for user ${userId}`);
 
   res.json({
@@ -440,6 +447,13 @@ export const deleteAccount = asyncHandler(async (req, res) => {
     if (activeRide) {
       throw new ConflictError('Cannot delete account while you have an active ride');
     }
+  }
+  const activeRiderRide = await Ride.exists({
+    rider: userId,
+    status: { $in: ['accepted', 'driver_en_route', 'arrived', 'in-progress'] },
+  });
+  if (activeRiderRide) {
+    throw new ConflictError('Cannot delete account while you have an active ride');
   }
   if (driver) {
     await Driver.findByIdAndDelete(driver._id);

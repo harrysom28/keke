@@ -186,7 +186,7 @@ class SocketService {
           plate_number: driver.vehicleDetails?.plateNumber,
           color: driver.vehicleDetails?.color,
         },
-        location: driver.currentLocation ? {
+        location: driver.currentLocation?.coordinates?.length === 2 ? {
           latitude: driver.currentLocation.coordinates[1],
           longitude: driver.currentLocation.coordinates[0],
         } : null,
@@ -218,7 +218,8 @@ class SocketService {
    * Emit driver location update to rider
    */
   async emitDriverLocationUpdate(ride, driver) {
-    if (!this.io || !driver.currentLocation) {
+    // currentLocation is always an object on a Mongoose document, so check the coordinates themselves.
+    if (!this.io || driver.currentLocation?.coordinates?.length !== 2) {
       return;
     }
 
@@ -298,7 +299,7 @@ class SocketService {
           plate_number: driver.vehicleDetails?.plateNumber,
           color: driver.vehicleDetails?.color,
         },
-        location: driver.currentLocation ? {
+        location: driver.currentLocation?.coordinates?.length === 2 ? {
           latitude: driver.currentLocation.coordinates[1],
           longitude: driver.currentLocation.coordinates[0],
         } : null,

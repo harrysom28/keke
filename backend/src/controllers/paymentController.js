@@ -4,7 +4,7 @@ import UserWalletTransaction from '../models/UserWalletTransaction.js';
 import Ride from '../models/Ride.js';
 import Driver from '../models/Driver.js';
 import DriverWallet from '../models/DriverWallet.js';
-import { getOrCreateWallet, getWithdrawableBalance, releasePendingForDriver, debitForPayout } from '../services/walletService.js';
+import { getOrCreateWallet, getWithdrawableBalance, releasePendingForDriver, debitForPayout, debitChangeFromDriver, undoChangeDebit } from '../services/walletService.js';
 import { NotFoundError, ValidationError, ConflictError, AuthorizationError } from '../utils/errors.js';
 import { asyncHandler } from '../utils/errors.js';
 import logger from '../utils/logger.js';
@@ -19,7 +19,7 @@ import {
   resolveAccountName,
 } from '../services/paystackService.js';
 import { calculateFareBreakdown as calculateFareBreakdownFromSettings } from '../services/settingsService.js';
-import { startRideSearchAfterCardPayment } from '../services/rideCardPaymentDispatch.js';
+import { fulfilRideCardPayment, parsePaystackMetadata } from '../services/rideCardPaymentService.js';
 import { creditWalletFromPaystack } from '../services/walletFundingService.js';
 import WalletFundingTransaction from '../models/WalletFundingTransaction.js';
 import { creditRiderBalance, debitRiderBalance, getRiderBalance } from '../services/riderBalanceService.js';
@@ -29,15 +29,27 @@ const stripe = process.env.STRIPE_SECRET_KEY
   ? new Stripe(process.env.STRIPE_SECRET_KEY, { apiVersion: '2023-10-16' })
   : null;
 
+/** What the rider owes for a ride: fare after any promo discount. */
+function rideChargeAmount(ride) {
+  return Number(ride.fare?.riderChargeTotal != null ? ride.fare.riderChargeTotal : ride.fare?.totalFare || 0);
+}
+
+/** Refuse a second payment, including when money is already held, charged on a card or was paid in cash. */
+function assertRideUnpaid(ride) {
+  if (['completed', 'settled', 'cash_collected', 'held', 'charged'].includes(ride.paymentStatus)) {
+    throw new ConflictError('Ride has already been paid');
+  }
+}
+
 /**
  * Initialize payment - POST /api/payment/initialize
  */
 export const initializePayment = asyncHandler(async (req, res) => {
   const userId = req.user._id;
-  const { rideId, amount, method } = req.body;
+  const { rideId, method } = req.body;
 
-  if (!rideId || !amount || !method) {
-    throw new ValidationError('Ride ID, amount, and payment method are required');
+  if (!rideId || !method) {
+    throw new ValidationError('Ride ID and payment method are required');
   }
 
   const ride = await Ride.findById(rideId);
@@ -53,8 +65,12 @@ export const initializePayment = asyncHandler(async (req, res) => {
     throw new ValidationError('Ride must be completed before payment');
   }
 
-  if (ride.paymentStatus === 'completed') {
-    throw new ConflictError('Ride has already been paid');
+  assertRideUnpaid(ride);
+
+  // The server decides the price. The client's `amount` is accepted for old builds but never used.
+  const amount = rideChargeAmount(ride);
+  if (!(amount > 0)) {
+    throw new ValidationError('This ride has no fare to pay');
   }
 
   // For wallet payments, check balance
@@ -202,13 +218,9 @@ export const payForRideWithWallet = asyncHandler(async (req, res) => {
     throw new ValidationError('Ride must be completed before payment');
   }
 
-  if (ride.paymentStatus === 'completed') {
-    throw new ConflictError('Ride has already been paid');
-  }
+  assertRideUnpaid(ride);
 
-  const amount = Number(
-    ride.fare?.riderChargeTotal != null ? ride.fare.riderChargeTotal : ride.fare?.totalFare || 0
-  );
+  const amount = rideChargeAmount(ride);
   // Deduct from the rider wallet (one atomic, never-negative update; the key makes a second pay call a no-op)
   let debit;
   try {
@@ -569,28 +581,23 @@ export const verifyRideCardPayment = asyncHandler(async (req, res) => {
     throw new ValidationError('Payment could not be verified or did not succeed');
   }
 
-  const metadata = verified.metadata || {};
-  if (metadata.type !== 'ride_card' || metadata.userId !== userId.toString()) {
+  const metadata = parsePaystackMetadata(verified.metadata);
+  if (metadata.type !== 'ride_card' || String(metadata.userId) !== userId.toString()) {
     throw new ValidationError('This payment is not a ride card payment for your account');
   }
-
-  const rideId = metadata.rideId;
-  if (!rideId) {
+  if (!metadata.rideId) {
     throw new ValidationError('Ride id missing from payment metadata');
   }
 
-  const ride = await Ride.findById(rideId);
-  if (!ride) {
-    throw new NotFoundError('Ride');
+  const result = await fulfilRideCardPayment({ reference: ref, amountKobo: verified.amount, metadata });
+  if (result.outcome === 'refunded') {
+    throw new ValidationError('This ride can no longer be paid for. Your card payment is being refunded.');
   }
-  if (ride.rider?.toString?.() !== userId.toString()) {
-    throw new ValidationError('You do not have permission to verify this payment');
+  if (result.outcome === 'needs_review') {
+    throw new ValidationError('We received your payment but could not match it to this ride. Please contact support.');
   }
-
-  const alreadyPaid = ['charged', 'held', 'completed', 'settled'].includes(
-    String(ride.paymentStatus || '').toLowerCase()
-  );
-  if (alreadyPaid) {
+  const { ride } = result;
+  if (result.outcome === 'already_paid') {
     return res.json({
       status: 'success',
       message: 'Payment already confirmed',
@@ -602,52 +609,14 @@ export const verifyRideCardPayment = asyncHandler(async (req, res) => {
     });
   }
 
-  const amountKobo = Number(verified.amount || 0);
-  const amountNaira = amountKobo / 100;
-
-  ride.paymentStatus = 'charged';
-  ride.paymentMethod = 'card';
-  await ride.save();
-
-  try {
-    await Payment.findOneAndUpdate(
-      {
-        $or: [{ reference: ref }, { transactionId: ref }, { 'metadata.paystackReference': ref }],
-      },
-      {
-        $set: {
-          user: userId,
-          ride: ride._id,
-          amount: amountNaira,
-          method: 'card',
-          status: 'completed',
-          paymentType: 'ride_payment',
-          reference: ref,
-          transactionId: ref,
-          paidAt: new Date(),
-        },
-      },
-      { upsert: true, new: true }
-    );
-  } catch (err) {
-    if (err.code !== 11000) {
-      logger.warn(`verifyRideCardPayment: Payment upsert: ${err.message}`);
-    }
-  }
-
-  const dispatch = await startRideSearchAfterCardPayment(ride._id);
-  logger.info(
-    `Ride card payment verified for ride ${ride._id} (₦${amountNaira}); drivers_notified=${dispatch.drivers_notified}`
-  );
-
   return res.json({
     status: 'success',
     message: 'Card payment confirmed. Finding a driver…',
     data: {
       ride_id: ride._id.toString(),
       payment_status: 'charged',
-      amount: amountNaira,
-      drivers_notified: dispatch.drivers_notified,
+      amount: result.amount,
+      drivers_notified: result.driversNotified,
       already_paid: false,
     },
   });
@@ -672,7 +641,7 @@ export async function refundChargedCardRideIfNeeded(ride, options = {}) {
     .lean();
   const reference = payment?.transactionId || payment?.reference;
   if (!reference) {
-    logger.warn(`refundChargedCardRideIfNeeded: no Paystack ref for ride ${ride._id}`);
+    logger.error(`Card ride ${ride._id} was cancelled but has no Paystack reference: refund it manually`);
     return null;
   }
 
@@ -707,6 +676,8 @@ export async function refundChargedCardRideIfNeeded(ride, options = {}) {
       `Refunded card payment for ride ${ride._id} (ref ${reference}` +
         `${refundAmount != null ? `, refund ₦${refundAmount}, retained ₦${retainFee}` : ', full'})`
     );
+  } else {
+    logger.error(`Card refund for cancelled ride ${ride._id} (ref ${reference}) failed: refund it manually`);
   }
   return result;
 }
@@ -1054,21 +1025,60 @@ export const retrieveChange = asyncHandler(async (req, res) => {
       },
     });
   }
-
-  // Add change to wallet
-  const credit = await creditRiderBalance(userId, changeAmount, {
-    type: 'change_return',
-    rideId,
-    idempotencyKey: `change:${rideId}`,
-    description: 'Change returned after cash ride',
-  });
-  if (credit.pending) {
-    throw new ValidationError('Your change is being processed. If it does not appear shortly, contact support.');
+  if (ride.paymentMethod !== 'cash' || ride.status !== 'completed' || !ride.driver) {
+    throw new ValidationError('Change is only available after a completed cash ride');
   }
 
-  // Update ride
-  ride.changeAmount = 0;
-  await ride.save();
+  // Paid out before, but the ride still shows the amount: clear it, move nothing.
+  const paidBefore = await UserWalletTransaction.exists({ idempotencyKey: `change:${rideId}`, status: 'completed' });
+  if (paidBefore) {
+    await Ride.updateOne({ _id: ride._id }, { $set: { changeAmount: 0 } });
+    return res.json({
+      status: 'success',
+      message: 'The change for this ride was already returned',
+      data: { change_amount: 0 },
+    });
+  }
+
+  // Claim the change (one winner), take it from the driver who kept the cash, then give it to the rider.
+  const claim = await Ride.updateOne({ _id: ride._id, changeAmount }, { $set: { changeAmount: 0 } });
+  if (claim.modifiedCount !== 1) {
+    throw new ConflictError('Your change is already being processed');
+  }
+  const restoreClaim = () => Ride.updateOne({ _id: ride._id }, { $set: { changeAmount } });
+
+  let debit;
+  try {
+    debit = await debitChangeFromDriver(ride.driver, changeAmount, ride._id);
+  } catch (err) {
+    await restoreClaim();
+    throw err;
+  }
+  if (!debit) {
+    await restoreClaim();
+    throw new ValidationError(
+      'Your driver does not have enough in their wallet to return your change yet. Please contact support.'
+    );
+  }
+
+  let credit;
+  try {
+    credit = await creditRiderBalance(userId, changeAmount, {
+      type: 'change_return',
+      rideId,
+      idempotencyKey: `change:${rideId}`,
+      description: 'Change returned after cash ride',
+    });
+  } catch (err) {
+    await undoChangeDebit(ride.driver, changeAmount, debit.transactionId);
+    await restoreClaim();
+    throw err;
+  }
+  if (!credit.credited) {
+    // Another attempt owns this payment. Give the driver their money back.
+    await undoChangeDebit(ride.driver, changeAmount, debit.transactionId);
+    throw new ValidationError('Your change is being processed. If it does not appear shortly, contact support.');
+  }
 
   logger.info(`Change retrieved for ride ${rideId}: $${changeAmount}`);
 

@@ -196,16 +196,21 @@ console.log('\nB. referral reward');
 console.log('\nC. change after a cash ride');
 {
   const u = await makeRider();
-  const ride = await makeRide(u._id, { changeAmount: 150 });
+  // The driver kept the cash, so the change comes out of the driver's wallet.
+  const driverId = new mongoose.Types.ObjectId();
+  await DriverWallet.create({ driverId, availableBalance: 200 });
+  const driverHas = async () => (await DriverWallet.findOne({ driverId }).lean()).availableBalance;
+  const ride = await makeRide(u._id, { changeAmount: 150, driver: driverId });
   const r1 = await call(payments.retrieveChange, { user: { _id: u._id }, query: { rideId: ride._id.toString() } });
   eq(r1.body?.data?.change_amount, 150, 'change returned' + errMsg(r1)); eq(await wallet(u._id), 150, 'wallet got the change');
-  eq(await mirror(u._id), 150, 'mirror matches');
+  eq(await mirror(u._id), 150, 'mirror matches'); eq(await driverHas(), 50, 'driver paid for it');
   const r2 = await call(payments.retrieveChange, { user: { _id: u._id }, query: { rideId: ride._id.toString() } });
   eq(r2.body?.data?.change_amount, 0, 'second call: nothing left'); eq(await wallet(u._id), 150, 'no double credit');
   // ride.save failed after the credit on a first attempt: changeAmount is still set, the key stops a second payment
   await Ride.updateOne({ _id: ride._id }, { $set: { changeAmount: 150 } });
   const r3 = await call(payments.retrieveChange, { user: { _id: u._id }, query: { rideId: ride._id.toString() } });
   check(!r3.error, 'replay after a half-finished first attempt is accepted' + errMsg(r3)); eq(await wallet(u._id), 150, 'still no double credit');
+  eq(await driverHas(), 50, 'and the driver is not charged twice');
 }
 
 console.log('\nD. cancellation refund');

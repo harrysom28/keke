@@ -8,6 +8,7 @@
  * Covered: DVA bank transfers (dedicated_nuban / bank_transfer) and card wallet top-ups (metadata.type = wallet_topup).
  * Ride card payments and everything else are left alone.
  */
+import { parsePaystackMetadata } from './rideCardPaymentService.js';
 import axios from 'axios';
 import User from '../models/User.js';
 import WalletFundingTransaction from '../models/WalletFundingTransaction.js';
@@ -37,7 +38,9 @@ async function fetchSuccessfulTransactions({ from, perPage = 100, maxPages = 60 
 
 function classify(t) {
   const channel = String(t.channel || t.authorization?.channel || '').toLowerCase();
-  const metadata = t.metadata && typeof t.metadata === 'object' ? t.metadata : {};
+  const metadata = parsePaystackMetadata(t.metadata);
+  // Ride payments are not wallet money, whatever channel the rider paid through.
+  if (metadata.type === 'ride_card') return null;
   if (DVA_CHANNELS.includes(channel)) return { kind: 'dva', channel, metadata };
   if (metadata.type === 'wallet_topup' && metadata.userId) return { kind: 'card_topup', channel: 'card', metadata };
   return null;

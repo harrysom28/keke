@@ -43,7 +43,8 @@ const paymentSchema = new mongoose.Schema(
       type: String,
       // Do not default to null — sparse unique indexes treat null as a value and
       // reject a second document with reference: null.
-      sparse: true,
+      // The unique sparse index is declared below. Do not add index options here: two definitions of the same index
+      // conflict, and MongoDB then keeps the first (non-unique) one.
     },
     /** Paystack access_code (returned from initialize, used by frontend) */
     access_code: {

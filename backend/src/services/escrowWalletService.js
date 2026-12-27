@@ -500,7 +500,18 @@ export async function driverCancelPayoutAllowed(driverUserId) {
 /**
  * Process cancellation: release hold or apply penalty and pay driver. Uses admin settings; caps driver payouts per day.
  */
-export async function processCancellation(rideId, riderId, driverUserId, fareAmount, scenario) {
+/**
+ * @param {number} [o.riderPenalty]  afterArrival only: distance-based fee (settingsService.getCancellationPolicy) to
+ *   keep from the held fare. Without it the whole hold is returned.
+ */
+export async function processCancellation(
+  rideId,
+  riderId,
+  driverUserId,
+  fareAmount,
+  scenario,
+  { riderPenalty = 0 } = {}
+) {
   const idempotencyKey = `cancel:${rideId}`;
   const existing = await UserWalletTransaction.findOne({ idempotencyKey });
   if (existing) return { success: true, scenario };
@@ -633,21 +644,26 @@ export async function processCancellation(rideId, riderId, driverUserId, fareAmo
         }
       } else if (scenario === 'afterArrival') {
         const driverPayout = policyAfterArrival.driverPayout ?? 150;
+        const fee = Math.min(releaseAmount, Math.max(0, Number(riderPenalty) || 0));
+        const refundAmount = releaseAmount - fee;
 
         const riderWallet = await UserWallet.findOneAndUpdate(
           { userId: riderId, userType: 'rider' },
-          { $inc: { availableBalance: releaseAmount, heldBalance: -releaseAmount } },
+          { $inc: { availableBalance: refundAmount, heldBalance: -releaseAmount } },
           { new: true, ...opts }
         );
         await syncLegacyUserBalanceFromWallet(riderId, riderWallet, session);
         transactions.push({
           userId: riderId,
           rideId,
-          type: 'hold_release',
-          amount: releaseAmount,
-          balanceBefore: riderWallet.availableBalance - releaseAmount,
+          type: fee > 0 ? 'cancel_penalty' : 'hold_release',
+          amount: fee > 0 ? -fee : releaseAmount,
+          balanceBefore: riderWallet.availableBalance - refundAmount,
           balanceAfter: riderWallet.availableBalance,
-          description: 'Fare refunded (service charge non-refundable)',
+          description:
+            fee > 0
+              ? 'Cancellation fee for distance travelled (rest of fare refunded)'
+              : 'Fare refunded (service charge non-refundable)',
           idempotencyKey,
           status: 'completed',
         });

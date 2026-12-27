@@ -78,7 +78,6 @@ export async function emitTripEvent(ride, event, payload, { rider = true, driver
  * @param {object} ride    Ride document (in-progress)
  * @param {object} driver  Driver document
  * @param {object} opts
- * @param {string} [opts.paymentStatus]  client-supplied status for non-cash, non-prepaid rides
  * @param {string} [opts.completedBy]    'driver' (default)
  * @param {object} [opts.proximity]      { fields, flag } from proximityFieldsForCompletion
  * @param {object} [opts.extraSet]       additional fields to set atomically (e.g. rider response)
@@ -87,7 +86,7 @@ export async function emitTripEvent(ride, event, payload, { rider = true, driver
 export async function finalizeDriverCompletion(
   ride,
   driver,
-  { paymentStatus, completedBy = 'driver', proximity = null, extraSet = null } = {}
+  { completedBy = 'driver', proximity = null, extraSet = null } = {}
 ) {
   const rideId = ride._id.toString();
   const userId = driver.user;
@@ -108,10 +107,10 @@ export async function finalizeDriverCompletion(
   // Prepaid Paystack card — keep charged until processRidePayment settles + credits driver
   const isPrepaidCard = ride.paymentMethod === 'card' && ['held', 'charged'].includes(ride.paymentStatus);
   if (!isEscrowWallet && !isPrepaidCard) {
-    if (ride.paymentMethod === 'cash') {
+    // Never take the driver app's word that a ride is paid. 'pending' lets processRidePayment below really charge the
+    // rider; marking it 'completed' here made that step skip the charge as "already processed".
+    if (ride.paymentMethod === 'cash' || !['completed', 'settled'].includes(ride.paymentStatus)) {
       set.paymentStatus = 'pending';
-    } else {
-      set.paymentStatus = paymentStatus || 'completed';
     }
   }
 
@@ -131,8 +130,13 @@ export async function finalizeDriverCompletion(
   await ride.populate('vehicleType');
 
   // Make driver available again for the next trip
-  const { restoreDriverAvailabilityAfterTrip } = await import('./driverAvailabilityService.js');
-  await restoreDriverAvailabilityAfterTrip(driver);
+  // From here on the trip IS completed: nothing below may throw, or the driver sees an error for a finished trip.
+  try {
+    const { restoreDriverAvailabilityAfterTrip } = await import('./driverAvailabilityService.js');
+    await restoreDriverAvailabilityAfterTrip(driver);
+  } catch (err) {
+    logger.error(`Could not make driver ${driver._id} available after ride ${rideId}: ${err.message}`);
+  }
 
   // Cancel any automation timers for this ride
   if (global.automationTimers && global.automationTimers.has(rideId)) {
@@ -159,20 +163,24 @@ export async function finalizeDriverCompletion(
   }
 
   // Send real-time notification to rider (after payment processing)
-  const { getSocketService } = await import('./socketService.js');
-  const socketService = getSocketService();
-  if (socketService) {
-    await socketService.emitRideCompleted(ride);
-    await socketService.emitRideStatusUpdate(ride, 'completed', driver);
-    try {
-      const payload = { rideId: ride._id.toString(), completedBy: 'driver', fare: ride.fare?.totalFare ?? 0 };
-      socketService.io?.to(`user:${ride.rider._id.toString()}`).emit('trip:completed', payload);
-      socketService.io?.to(`driver:${driver._id.toString()}`).emit('trip:completed', payload);
-      socketService.io?.to(`driver:${userId.toString()}`).emit('trip:completed', payload);
-      void safeTrigger(`private.ride.${ride._id.toString()}`, 'trip:completed', payload);
-    } catch (e) {
-      logger.debug(`trip:completed emit skipped: ${e.message}`);
+  try {
+    const { getSocketService } = await import('./socketService.js');
+    const socketService = getSocketService();
+    if (socketService) {
+      await socketService.emitRideCompleted(ride);
+      await socketService.emitRideStatusUpdate(ride, 'completed', driver);
+      try {
+        const payload = { rideId: ride._id.toString(), completedBy: 'driver', fare: ride.fare?.totalFare ?? 0 };
+        socketService.io?.to(`user:${ride.rider._id.toString()}`).emit('trip:completed', payload);
+        socketService.io?.to(`driver:${driver._id.toString()}`).emit('trip:completed', payload);
+        socketService.io?.to(`driver:${userId.toString()}`).emit('trip:completed', payload);
+        void safeTrigger(`private.ride.${ride._id.toString()}`, 'trip:completed', payload);
+      } catch (e) {
+        logger.debug(`trip:completed emit skipped: ${e.message}`);
+      }
     }
+  } catch (err) {
+    logger.error(`Realtime completion events failed for ride ${rideId}: ${err.message}`);
   }
 
   try {

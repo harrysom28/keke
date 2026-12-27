@@ -23,7 +23,19 @@ export async function restoreDriverAvailabilityAfterTrip(driverIdOrDoc) {
     driver.onlineSessionStartedAt = new Date();
   }
 
-  await driver.save();
+  // Targeted update, not driver.save(): save() validates the whole profile, so a driver with e.g. no vehicle colour
+  // on file would make every "end trip" fail here, after the ride is completed and before it is paid.
+  await Driver.updateOne(
+    { _id: driver._id },
+    {
+      $set: {
+        isAvailable: true,
+        isOnline: true,
+        lastActiveAt: driver.lastActiveAt,
+        onlineSessionStartedAt: driver.onlineSessionStartedAt,
+      },
+    }
+  );
   return true;
 }
 

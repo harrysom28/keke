@@ -2112,7 +2112,7 @@ export const adminForceCompleteRide = asyncHandler(async (req, res) => {
   const { rideId } = req.params;
   const { reason, adminNote } = req.body || {};
 
-  const ride = await Ride.findById(rideId);
+  let ride = await Ride.findById(rideId);
   if (!ride) {
     throw new NotFoundError('Ride');
   }
@@ -2124,19 +2124,31 @@ export const adminForceCompleteRide = asyncHandler(async (req, res) => {
     );
   }
 
-  ride.status = 'completed';
-  ride.completed_by = 'admin';
-  ride.completion_reason = 'admin_resolved';
-  ride.flag = ride.flag || 'admin_completed';
-  ride.completedAt = new Date();
-  ride.adminNote = adminNote || null;
-  ride.statusHistory.push({
-    status: 'completed',
-    timestamp: new Date(),
-    note: `Ride completed by admin${reason ? `: ${reason}` : ''}`,
-  });
-
-  await ride.save();
+  const completedAt = new Date();
+  const claim = await Ride.updateOne(
+    { _id: ride._id, status: { $in: COMPLETABLE_STATUSES } },
+    {
+      $set: {
+        status: 'completed',
+        completed_by: 'admin',
+        completion_reason: 'admin_resolved',
+        flag: ride.flag || 'admin_completed',
+        completedAt,
+        adminNote: adminNote || null,
+      },
+      $push: {
+        statusHistory: {
+          status: 'completed',
+          timestamp: completedAt,
+          note: `Ride completed by admin${reason ? `: ${reason}` : ''}`,
+        },
+      },
+    }
+  );
+  if (claim.modifiedCount !== 1) {
+    throw new ConflictError('This ride was just completed or changed. Refresh and check again.');
+  }
+  ride = await Ride.findById(ride._id);
 
   if (ride.driver) {
     try {
@@ -2739,6 +2751,14 @@ export const processRefund = asyncHandler(async (req, res) => {
       idempotencyKey: `refund:payment:${payment._id}:${Number(payment.refundAmount) || 0}`,
       description: 'Admin payment refund to wallet',
     });
+  } else if (payment.method === 'card' && payment.reference && !payment.stripeChargeId && !payment.stripePaymentIntentId) {
+    // Card rides are charged through Paystack
+    const { refundTransaction } = await import('../services/paystackService.js');
+    const refund = await refundTransaction(payment.reference, refundAmount);
+    if (!refund?.status) {
+      throw new ValidationError('Paystack did not accept this refund. Check it in the Paystack dashboard.');
+    }
+    logger.info(`Paystack refund requested for payment ${id} (${refundAmount})`);
   } else if (payment.method === 'stripe' || payment.method === 'card') {
     // Process Stripe refund
     try {
@@ -2918,9 +2938,14 @@ export const approveWithdrawal = asyncHandler(async (req, res) => {
   // Wallet funds were already reserved via debitForPayout when the request was created.
   // Approving marks the request complete — send NGN to the driver's bank outside
   // the app (manual transfer or Paystack Transfer) using bank details on the record.
+  // Conditional: two admins (or a double click) approving and rejecting at once must not both succeed.
+  const paidAt = new Date();
+  const claim = await Payment.updateOne({ _id: id, status: 'pending' }, { $set: { status: 'completed', paidAt } });
+  if (claim.modifiedCount !== 1) {
+    throw new ConflictError('This withdrawal was already handled');
+  }
   payment.status = 'completed';
-  payment.paidAt = new Date();
-  await payment.save();
+  payment.paidAt = paidAt;
 
   await logAdminAction({
     adminId: req.user._id,
@@ -2996,6 +3021,16 @@ export const rejectWithdrawal = asyncHandler(async (req, res) => {
 
   const withdrawalAmount = Math.abs(payment.amount);
 
+  // Claim it first, so a double click cannot return the money twice.
+  const failureReason = reason || 'Rejected by admin';
+  const claim = await Payment.updateOne(
+    { _id: id, status: 'pending' },
+    { $set: { status: 'cancelled', failureReason } }
+  );
+  if (claim.modifiedCount !== 1) {
+    throw new ConflictError('This withdrawal was already handled');
+  }
+
   // Refund wallet funds reserved when the withdrawal was created (DriverWallet
   // is canonical). Also restore the legacy earnings.total field for older UIs.
   const driver = await Driver.findOne({ user: payment.user._id });
@@ -3007,15 +3042,18 @@ export const rejectWithdrawal = asyncHandler(async (req, res) => {
       logger.error(
         `Failed to restore DriverWallet after withdrawal reject ${id}: ${err.message}`
       );
+      // The driver has not been refunded: keep the request open so the admin can try again.
+      await Payment.updateOne({ _id: id, status: 'cancelled' }, { $set: { status: 'pending', failureReason: null } });
+      throw new ValidationError('Could not return the money to the driver wallet. Please try again.');
     }
-    driver.earnings = driver.earnings || {};
-    driver.earnings.total = (Number(driver.earnings.total) || 0) + withdrawalAmount;
-    await driver.save();
+    // Legacy field for older screens only. The money is already back, so this must not fail the request.
+    await Driver.updateOne({ _id: driver._id }, { $inc: { 'earnings.total': withdrawalAmount } }).catch((err) =>
+      logger.warn(`Legacy earnings.total sync failed after withdrawal reject ${id}: ${err.message}`)
+    );
   }
 
   payment.status = 'cancelled';
-  payment.failureReason = reason || 'Rejected by admin';
-  await payment.save();
+  payment.failureReason = failureReason;
 
   await logAdminAction({
     adminId: req.user._id,

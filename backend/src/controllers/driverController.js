@@ -52,6 +52,7 @@ import {
   cancelUnacceptedRide,
 } from '../services/driverNotificationService.js';
 import RideOffer from '../models/RideOffer.js';
+import { isRideParticipant } from '../utils/rideParticipants.js';
 import mongoose from 'mongoose';
 import { offerUnassignedScheduledRide } from '../services/scheduledRideService.js';
 import {
@@ -937,8 +938,13 @@ export const getLocations = asyncHandler(async (req, res) => {
   }
 
   if (type === 'passengers' && rideId) {
-    // Get passenger location for a specific ride
+    // Name, phone and live position of a rider: only for the two people on the ride, and admins.
+    if (!mongoose.isValidObjectId(rideId)) throw new ValidationError('Invalid ride ID');
     const ride = await Ride.findById(rideId).populate('rider', 'name phone profileImage currentLocation');
+    if (!ride) throw new NotFoundError('Ride');
+    if (!(await isRideParticipant(ride, req.user))) {
+      throw new AuthorizationError('You are not part of this ride');
+    }
     if (ride && ride.rider) {
       const rider = ride.rider;
       const riderId = rider?._id != null ? String(rider._id) : 'unknown';
@@ -1885,9 +1891,9 @@ export const acceptRide = asyncHandler(async (req, res) => {
     logger.error(`Ride accepted notification failed: ${err.message}`);
   }
 
-  // Make driver unavailable temporarily
+  // Make driver unavailable temporarily. The ride is already theirs, so (as in startRide) no whole-profile save().
   driver.isAvailable = false;
-  await driver.save();
+  await Driver.updateOne({ _id: driver._id }, { $set: { isAvailable: false } });
 
   await driver.populate('user', 'name phone profileImage rating');
   await ride.populate({
@@ -2640,8 +2646,9 @@ export const startRide = asyncHandler(async (req, res) => {
 
   await ride.save();
 
+  // The ride has started: an incomplete driver profile must not turn that into an error (save() validates all of it).
   driver.isAvailable = false;
-  await driver.save();
+  await Driver.updateOne({ _id: driver._id }, { $set: { isAvailable: false } });
   await ride.populate('rider', 'name phone profileImage rating deviceToken');
   await ride.populate('vehicleType');
 
@@ -2696,7 +2703,7 @@ export const startRide = asyncHandler(async (req, res) => {
  */
 export const completeRide = asyncHandler(async (req, res) => {
   const userId = req.user._id;
-  const { rideId, paymentStatus, location, reason, dropoff_flow: dropoffFlow } = req.body;
+  const { rideId, location, reason, dropoff_flow: dropoffFlow } = req.body;
 
   const driver = await Driver.findOne({ user: userId });
   if (!driver) {
@@ -2713,9 +2720,46 @@ export const completeRide = asyncHandler(async (req, res) => {
     throw new ValidationError('You are not assigned to this ride');
   }
 
+  const respondCompleted = async (completedRide) => {
+    const s = await getSettings();
+    res.json({
+      status: 'success',
+      message: 'Ride completed successfully',
+      data: {
+        ride: formatRideForDriver(completedRide),
+        fareBreakdown: {
+          baseFare: completedRide.fare?.totalFare ?? 0,
+          serviceCharge: s?.fees?.riderServiceCharge ?? 100,
+          total: (completedRide.fare?.totalFare ?? 0) + (s?.fees?.riderServiceCharge ?? 100),
+        },
+      },
+    });
+  };
+  const findCompletedRide = () =>
+    Ride.findOne({ _id: ride._id, status: 'completed' })
+      .populate('rider', 'name phone profileImage rating')
+      .populate('vehicleType');
+
+  // Already ended (lost reply, double tap, rider confirmed first): that is what the driver asked for, so say so.
+  // An error here left the driver stuck on a finished trip. Nothing is charged or sent again.
+  if (ride.status === 'completed') {
+    return respondCompleted(await findCompletedRide());
+  }
+
   if (ride.status !== 'in-progress') {
     throw new ValidationError('Ride is not in progress');
   }
+
+  // Of two simultaneous requests one completes the trip; the other gets the same answer.
+  const finalize = async (options) => {
+    try {
+      return { ...(await finalizeDriverCompletion(ride, driver, options)), won: true };
+    } catch (err) {
+      const done = err instanceof ValidationError ? await findCompletedRide() : null;
+      if (!done) throw err;
+      return { ride: done, won: false };
+    }
+  };
 
   let completedRide;
 
@@ -2730,8 +2774,7 @@ export const completeRide = asyncHandler(async (req, res) => {
         `You are ${distanceKm}km from the destination. Please get closer before ending the trip.`
       );
     }
-    ({ ride: completedRide } = await finalizeDriverCompletion(ride, driver, {
-      paymentStatus,
+    ({ ride: completedRide } = await finalize({
       completedBy: 'driver',
       proximity: {
         fields: {
@@ -2768,31 +2811,15 @@ export const completeRide = asyncHandler(async (req, res) => {
     const proximity = proximityFieldsForCompletion(measure, { reason: measure.tier === 'reason' ? reason : null });
     // ── End proximity check ──────────────────────────────────────────────────
 
-    ({ ride: completedRide } = await finalizeDriverCompletion(ride, driver, {
-      paymentStatus,
-      completedBy: 'driver',
-      proximity,
-    }));
+    const result = await finalize({ completedBy: 'driver', proximity });
+    completedRide = result.ride;
 
-    if (measure.tier === 'reason') {
+    if (result.won && measure.tier === 'reason') {
       await notifyRiderDropoffReview(completedRide, measure.distanceMeters);
     }
   }
 
-  const s = await getSettings();
-
-  res.json({
-    status: 'success',
-    message: 'Ride completed successfully',
-    data: {
-      ride: formatRideForDriver(completedRide),
-      fareBreakdown: {
-        baseFare: completedRide.fare?.totalFare ?? 0,
-        serviceCharge: s?.fees?.riderServiceCharge ?? 100,
-        total: (completedRide.fare?.totalFare ?? 0) + (s?.fees?.riderServiceCharge ?? 100),
-      },
-    },
-  });
+  await respondCompleted(completedRide);
 });
 
 /**
@@ -2925,21 +2952,40 @@ export const confirmPayment = asyncHandler(async (req, res) => {
     throw new ConflictError('Payment already confirmed');
   }
 
+  // A driver can vouch for cash in their own hand, never for money the platform should have received: confirming
+  // credits their withdrawable wallet, so a non-cash ride needs a completed payment on record.
+  const isCashRide = String(ride.paymentMethod || '').toLowerCase() === 'cash';
+  if (!isCashRide && !(await Payment.exists({ ride: ride._id, status: 'completed' }))) {
+    throw new ConflictError('This ride has not been paid in the app yet, so it cannot be confirmed.');
+  }
+
+  const previousPaymentStatus = ride.paymentStatus;
+  const claim = await Ride.updateOne(
+    { _id: ride._id, paymentStatus: previousPaymentStatus },
+    { $set: { paymentStatus: 'completed' } }
+  );
+  if (claim.modifiedCount !== 1) {
+    throw new ConflictError('Payment already confirmed');
+  }
   ride.paymentStatus = 'completed';
-  await ride.save();
 
   // Cash is paid directly to the driver and must never hit the withdrawable
   // wallet. Only credit the wallet for non-cash (online/wallet/card) payments.
-  const isCashRide = String(ride.paymentMethod || '').toLowerCase() === 'cash';
   try {
-    if (!isCashRide) {
-      const { applyRideEarningToWallet } = await import('../services/paymentService.js');
+    const { applyRideEarningToWallet, accrueCashCommissionDebt } = await import('../services/paymentService.js');
+    if (isCashRide) {
+      // Usually done at completion already; this covers a ride whose payment step failed. Idempotent per ride.
+      await accrueCashCommissionDebt(ride);
+    } else {
       await applyRideEarningToWallet(ride);
     }
-    driver.totalRides += 1;
-    await driver.save();
+    // processRidePayment counted the ride when it recorded the cash.
+    if (previousPaymentStatus !== 'cash_collected') {
+      driver.totalRides += 1;
+      await driver.save();
+    }
   } catch (err) {
-    logger.error(`applyRideEarningToWallet failed for ride ${rideId}: ${err.message}`);
+    logger.error(`Ride earning/commission failed for ride ${rideId}: ${err.message}`);
   }
 
   // Check and award driver challenges (in case payment was confirmed after ride complete)
@@ -3012,6 +3058,9 @@ export const confirmPayment = asyncHandler(async (req, res) => {
 /**
  * Change payment method - POST /api/driver/ride/change-payment
  */
+/** Sanity limit against typos. The change is paid from the driver's own wallet (paymentController.retrieveChange). */
+const MAX_CASH_CHANGE_NAIRA = 20000;
+
 export const changePaymentMethod = asyncHandler(async (req, res) => {
   const userId = req.user._id;
   const { rideId, paymentMethod, amount } = req.body;
@@ -3039,10 +3088,25 @@ export const changePaymentMethod = asyncHandler(async (req, res) => {
     if (!validMethods.includes(paymentMethod)) {
       throw new ValidationError('Invalid payment method');
     }
-    ride.paymentMethod = paymentMethod;
+    if (paymentMethod !== ride.paymentMethod) {
+      // A driver may only fall back to cash, and only while nothing has been taken from the rider: switching a ride
+      // with a wallet hold or a card charge would strand that money.
+      const hasHold = await UserWalletTransaction.exists({ idempotencyKey: `hold:${ride._id}`, type: 'hold' });
+      if (paymentMethod !== 'cash' || hasHold || !['pending', 'failed'].includes(ride.paymentStatus)) {
+        throw new ValidationError('The payment method for this ride cannot be changed');
+      }
+      ride.paymentMethod = 'cash';
+    }
   }
-  if (amount != null && amount !== '' && !Number.isNaN(parseFloat(amount))) {
-    ride.changeAmount = parseFloat(amount);
+  if (amount != null && amount !== '') {
+    const change = Math.round(Number(amount) * 100) / 100;
+    if (!Number.isFinite(change) || change < 0 || change > MAX_CASH_CHANGE_NAIRA) {
+      throw new ValidationError(`Change must be between ₦0 and ₦${MAX_CASH_CHANGE_NAIRA.toLocaleString()}`);
+    }
+    if (ride.paymentMethod !== 'cash') {
+      throw new ValidationError('Change can only be recorded for cash rides');
+    }
+    ride.changeAmount = change;
   }
   await ride.save();
 
@@ -3163,7 +3227,7 @@ const formatDriverResponse = (driver) => {
     cancellation_rate: driver.cancellationRate,
     bank_account: driver.bankAccount || null,
     insurance: driver.insurance || null,
-    current_location: driver.currentLocation ? {
+    current_location: driver.currentLocation?.coordinates?.length === 2 ? {
       latitude: driver.currentLocation.coordinates[1],
       longitude: driver.currentLocation.coordinates[0],
       address: driver.currentLocation.address,

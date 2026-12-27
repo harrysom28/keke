@@ -25,8 +25,8 @@
     "seed:places:dry-run": "node scripts/seedAllCities.js --dry-run",
     "seed:city": "node scripts/seedAllCities.js --city",
     "seed:places:all": "node scripts/seedAllCities.js --all",
-    "test": "jest --coverage",
-    "test:watch": "jest --watch",
+    "test": "node --test --test-force-exit \"tests/*.test.js\"",
+    "test:watch": "node --test --watch \"tests/*.test.js\"",
     "lint": "eslint src/**/*.js",
     "format": "prettier --write \"src/**/*.js\"",
     "swagger": "node src/swagger/swagger.js"
