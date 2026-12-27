@@ -127,6 +127,36 @@ export function safeTrigger(channel, event, payload) {
 }
 
 /**
+ * Names of the channels starting with `prefix` that at least one app is subscribed to right now.
+ * Pusher counts every publish against the daily quota even when nobody is listening, so periodic, cosmetic
+ * broadcasts must check this first. Returns an empty set when Pusher is off or does not answer. NEVER rejects.
+ */
+export async function getOccupiedChannels(prefix) {
+  if (!pusher) return new Set();
+  let timer = null;
+  try {
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(
+        () => reject(Object.assign(new Error(`no response after ${TRIGGER_TIMEOUT_MS}ms`), { code: 'PUSHER_TIMEOUT' })),
+        TRIGGER_TIMEOUT_MS
+      );
+      timer.unref?.();
+    });
+    const lookup = (async () => {
+      const res = await pusher.get({ path: '/channels', params: { filter_by_prefix: prefix } });
+      return res.json();
+    })();
+    const body = await Promise.race([lookup, timeout]);
+    return new Set(Object.keys(body?.channels || {}));
+  } catch (err) {
+    logTriggerFailure(err, `${prefix}*`, 'channel lookup');
+    return new Set();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
  * Pusher service for emitting real-time events to mobile app
  */
 class PusherService {
