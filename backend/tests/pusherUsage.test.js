@@ -63,3 +63,48 @@ test('when the lookup fails nothing is sent and nothing crashes', async () => {
   lookupStatus = 403;
   assert.equal((await tick()).length, 0);
 });
+
+test('trip, payment and cancellation events reach only the people on that trip', async () => {
+  const { getPusherService } = await import('../src/services/pusherService.js');
+  const pusher = getPusherService();
+  const payment = { _id: 'p1', amount: 1000, method: 'wallet', status: 'completed' };
+  const driver = { _id: 'driver1', user: { _id: 'driverUser1' } };
+  // The rider is a plain id in some callers and a populated document in others.
+  for (const rider of ['rider1', { _id: 'rider1', name: 'Ada' }]) {
+    const ride = { _id: 'ride1', rider, status: 'cancelled', fare: { totalFare: 1000 }, paymentStatus: 'completed' };
+    messages.length = 0;
+    pusher.emitRideAccepted(ride, driver);
+    pusher.emitRideStarted(ride, driver);
+    pusher.emitRideStatusUpdate(ride, 'completed', driver);
+    pusher.emitRideCompleted(ride);
+    pusher.emitPaymentReceipt(ride, payment);
+    pusher.emitRideCancelled(ride, 'driver', 'test');
+    await settle();
+    const sent = messages.map((m) => `${m.channels?.[0] ?? m.channel} ${m.name}`);
+    const own = /^(private-user-rider1|private\.user\.rider1|private\.ride\.ride1) /;
+    assert.deepEqual(sent.filter((s) => !own.test(s)), []);
+    for (const expected of [
+      'private-user-rider1 payment',
+      'private-user-rider1 driver_cancelled',
+      'private-user-rider1 ride_cancelled',
+      'private-user-rider1 ride.status',
+      'private.ride.ride1 ride.started',
+      'private.ride.ride1 ride.completed',
+    ]) {
+      assert.ok(sent.includes(expected), `missing ${expected}`);
+    }
+  }
+});
+
+test('no code publishes to a channel shared by everyone', async () => {
+  const { readdirSync, readFileSync } = await import('node:fs');
+  const src = new URL('../src/', import.meta.url);
+  const shared = [];
+  for (const file of readdirSync(src, { recursive: true }).filter((f) => f.endsWith('.js'))) {
+    const code = readFileSync(new URL(file, src), 'utf8');
+    for (const [, channel] of code.matchAll(/safeTrigger\(\s*['"`]([^'"`]+)['"`]/g)) {
+      if (!channel.includes('${') && channel !== 'test-channel') shared.push(`${file}: ${channel}`);
+    }
+  }
+  assert.deepEqual(shared, []);
+});

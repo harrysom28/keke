@@ -158,6 +158,10 @@ export async function getOccupiedChannels(prefix) {
 
 /**
  * Pusher service for emitting real-time events to mobile app
+ *
+ * Every channel must name one user, driver or ride. The rider app still subscribes to the shared private.payment,
+ * private.started, private.completed_ride and private.driver_cancelled, but nothing may be published there: every
+ * connected rider receives it, and installed builds treat any driver_cancelled as their own ride being cancelled.
  */
 class PusherService {
   constructor() {
@@ -315,8 +319,6 @@ class PusherService {
       safeTrigger(`private-user-${riderId}`, 'ride.status', payload);
       safeTrigger(`private-user-${riderId}`, 'ride_cancelled', payload);
       safeTrigger(`private.user.${riderId}`, 'ride.status', payload);
-      // Legacy channel the rider app still listens on
-      safeTrigger('private.driver_cancelled', 'driver_cancelled', payload);
       safeTrigger(`private-user-${riderId}`, 'driver_cancelled', payload);
       logger.debug(`Pusher: ride_cancelled emitted for ride ${ride._id} (${internalStatus})`);
     } catch (error) {
@@ -342,11 +344,6 @@ class PusherService {
         timestamp: new Date().toISOString(),
       };
 
-      // Mobile listens on the global private.completed_ride (and on private.ride.*).
-      if (ride.rider) {
-        safeTrigger(`private.completed_ride`, 'completed_ride', completedData);
-      }
-      
       // Emit to ride channel
       safeTrigger(`private.ride.${ride._id.toString()}`, 'ride.completed', completedData);
 
@@ -374,9 +371,9 @@ class PusherService {
         timestamp: new Date().toISOString(),
       };
 
-      // Mobile listens on the global private.payment.
       if (ride.rider) {
-        safeTrigger(`private.payment`, 'payment', receiptData);
+        const riderId = ride.rider._id?.toString?.() || ride.rider.toString();
+        safeTrigger(`private-user-${riderId}`, 'payment', receiptData);
       }
 
       logger.info(`Pusher: Payment receipt event emitted for ride ${ride._id}`);
@@ -401,8 +398,6 @@ class PusherService {
         timestamp: new Date().toISOString(),
       };
 
-      // Mobile listens on the global private.started (and on private.ride.*).
-      safeTrigger(`private.started`, 'started', startedData);
       safeTrigger(`private.ride.${ride._id.toString()}`, 'ride.started', startedData);
 
       logger.info(`Pusher: Ride started event emitted for ride ${ride._id}`);

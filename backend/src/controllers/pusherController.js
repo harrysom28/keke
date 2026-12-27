@@ -85,7 +85,7 @@ export const pusherUserAuth = asyncHandler(async (req, res) => {
       'private-passenger_cancelled',
     ]);
     if (GLOBAL_PRIVATE_CHANNELS.has(channel_name)) {
-      // These are global channels - authorize for any authenticated user
+      // Installed apps still subscribe to these, so keep authorizing them. Nothing is published there any more.
       const auth = pusher.authorizeChannel(socket_id, channel_name);
       logger.info(`Pusher global channel authorized: ${channel_name} for user ${userId}`);
       return res.json(auth);
