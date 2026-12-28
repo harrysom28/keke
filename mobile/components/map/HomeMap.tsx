@@ -28,6 +28,8 @@ import type { LatLng } from "@/utils/polylineDecoder";
 import type { DriverMapItem } from "@/src/types/driver";
 
 /** The least height the visible map may shrink to. */
+/** One shared empty list: a new one per render would look like a new route. */
+const NO_ROUTE: NonNullable<HomeMapProps["routeCoords"]> = [];
 const MIN_VISIBLE_MAP_PX = 80;
 const LEGAL_LABEL_INSETS_BY_STATE: Record<MapState, { top: number; left: number; bottom: number; right: number }> = {
   idle: { top: 0, left: 8, bottom: 6, right: 0 },
@@ -226,7 +228,7 @@ function HomeMapComponent({
   pickup,
   dropoff,
   userLocation: userLocationProp,
-  routeCoords = [],
+  routeCoords = NO_ROUTE,
   routeLoading,
   etaLabel,
   arriveByLabel,
@@ -474,6 +476,99 @@ function HomeMapComponent({
     gestureEpoch,
   ]);
 
+  // The clustering wrapper regroups every marker whenever it is handed a new list, so hand it the same
+  // one until something on the map really changes.
+  const mapItems = useMemo(
+    () => [
+      <UserMarker
+        key="user"
+        latitude={userLocation.latitude}
+        longitude={userLocation.longitude}
+        heading={userHeading}
+        zIndex={MAP_LAYER.user}
+      />,
+      showLiveAssignedDriver ? (
+        <LiveDriverMarker
+          key="assigned-driver"
+          latitude={driverLiveLocation!.lat}
+          longitude={driverLiveLocation!.lng}
+          zIndex={MAP_LAYER.assignedDriver}
+        />
+      ) : null,
+      visibleDrivers.map((d) => (
+        <DriverMarker
+          key={d.id}
+          driver={d}
+          zIndex={MAP_LAYER.nearby}
+          coordinate={{ latitude: d.latitude, longitude: d.longitude }}
+        />
+      )),
+      hasPickup && (
+        <RoutePin
+          key="pickup"
+          coordinate={pickup!}
+          color="#2E7D52"
+          label={etaLabel}
+          labelSide="above"
+          zIndex={MAP_LAYER.pin}
+          cluster={false}
+        />
+      ),
+      hasDropoff && (
+        <RoutePin
+          key="dropoff"
+          coordinate={dropoff!}
+          color="#e74c3c"
+          label={arriveByLabel}
+          labelColor="#5B21B6"
+          zIndex={MAP_LAYER.pin}
+          cluster={false}
+        />
+      ),
+      hasRoute && (
+        <React.Fragment key="route">
+          <Polyline
+            coordinates={routeCoords}
+            strokeWidth={ROUTE_SHADOW_WIDTH}
+            strokeColor="rgba(0,0,0,0.1)"
+            lineCap="round"
+            lineJoin="round"
+            geodesic
+            zIndex={1}
+          />
+          <Polyline
+            coordinates={routeCoords}
+            strokeWidth={ROUTE_STROKE_WIDTH}
+            strokeColor={ROUTE_COLOR}
+            lineCap="round"
+            lineJoin="round"
+            geodesic
+            zIndex={2}
+          />
+        </React.Fragment>
+      ),
+    ],
+    [
+      userLocation.latitude,
+      userLocation.longitude,
+      userHeading,
+      showLiveAssignedDriver,
+      driverLiveLocation?.lat,
+      driverLiveLocation?.lng,
+      visibleDrivers,
+      hasPickup,
+      pickup?.latitude,
+      pickup?.longitude,
+      etaLabel,
+      hasDropoff,
+      dropoff?.latitude,
+      dropoff?.longitude,
+      arriveByLabel,
+      hasRoute,
+      routeCoords,
+    ]
+  );
+
   return (
     <View
       style={StyleSheet.absoluteFill}
@@ -504,7 +599,8 @@ function HomeMapComponent({
           onTouchStart={markMapGesture}
           onTouchEnd={scheduleMapGestureEnd}
           onTouchCancel={scheduleMapGestureEnd}
-          mapPadding={mapPadding}
+          // Android crashes when the padding changes after layout but before Google's map exists.
+          mapPadding={mapReady ? mapPadding : undefined}
           legalLabelInsets={legalLabelInsets}
           clusteringEnabled={true}
           clusterColor="#3C8F7C"
@@ -512,69 +608,7 @@ function HomeMapComponent({
           radius={80}
           minPoints={2}
         >
-        <UserMarker
-          latitude={userLocation.latitude}
-          longitude={userLocation.longitude}
-          heading={userHeading}
-          zIndex={MAP_LAYER.user}
-        />
-        {showLiveAssignedDriver ? (
-          <LiveDriverMarker
-            latitude={driverLiveLocation!.lat}
-            longitude={driverLiveLocation!.lng}
-            zIndex={MAP_LAYER.assignedDriver}
-          />
-        ) : null}
-        {visibleDrivers.map((d) => (
-          <DriverMarker
-            key={d.id}
-            driver={d}
-            zIndex={MAP_LAYER.nearby}
-            coordinate={{ latitude: d.latitude, longitude: d.longitude }}
-          />
-        ))}
-        {hasPickup && (
-          <RoutePin
-            coordinate={pickup!}
-            color="#2E7D52"
-            label={etaLabel}
-            labelSide="above"
-            zIndex={MAP_LAYER.pin}
-            cluster={false}
-          />
-        )}
-        {hasDropoff && (
-          <RoutePin
-            coordinate={dropoff!}
-            color="#e74c3c"
-            label={arriveByLabel}
-            labelColor="#5B21B6"
-            zIndex={MAP_LAYER.pin}
-            cluster={false}
-          />
-        )}
-        {hasRoute && (
-          <>
-            <Polyline
-              coordinates={routeCoords}
-              strokeWidth={ROUTE_SHADOW_WIDTH}
-              strokeColor="rgba(0,0,0,0.1)"
-              lineCap="round"
-              lineJoin="round"
-              geodesic
-              zIndex={1}
-            />
-            <Polyline
-              coordinates={routeCoords}
-              strokeWidth={ROUTE_STROKE_WIDTH}
-              strokeColor={ROUTE_COLOR}
-              lineCap="round"
-              lineJoin="round"
-              geodesic
-              zIndex={2}
-            />
-          </>
-        )}
+          {mapItems}
         </MapView>
       </View>
       {routeLoading && (

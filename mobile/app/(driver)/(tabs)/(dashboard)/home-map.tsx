@@ -63,6 +63,7 @@ import apiClient from "@/utils/apiClient";
 import { isTemporaryFailure } from "@/utils/connectivity";
 import { useOnResume } from "@/hooks/useConnectivity";
 import { useThrottledLocationUpdate } from "@/hooks/useThrottledLocationUpdate";
+import { useNearbyDemand } from "@/hooks/useNearbyDemand";
 import usePusherChannel from "@/hooks/usePusherChannel";
 import Svg, { Path } from "react-native-svg";
 import {
@@ -187,6 +188,9 @@ export default function HomeScreen() {
       })
       .catch(() => {});
   }, [isFocused]);
+
+  const hasActiveRide = Object.keys(ride).length > 0;
+  const demandText = useNearbyDemand(isFocused && sessionOnline && !hasActiveRide, sessionOnline);
 
   // Location heartbeats: useDriverSession in driver/_layout (background + 30s).
   const mapRegion = hasValidLocation && location
@@ -685,7 +689,12 @@ export default function HomeScreen() {
             onLayout={({ nativeEvent: { layout } }) =>
               setMapSize({ width: Math.round(layout.width), height: Math.round(layout.height) })
             }
-            mapPadding={{ top: hasRoute ? coveredTop : 0, right: 0, bottom: coveredBottom, left: 0 }}
+            // Android crashes when the padding changes after layout but before Google's map exists.
+            mapPadding={
+              mapReady
+                ? { top: hasRoute ? coveredTop : 0, right: 0, bottom: coveredBottom, left: 0 }
+                : undefined
+            }
             onPanDrag={() => {
               if (following) setFollowing(false);
             }}
@@ -960,13 +969,11 @@ export default function HomeScreen() {
               style={tw`w-[28px] h-[28px]`}
             />
             <Text
-              style={tw.style(`text-base text-black`, {
+              style={tw.style(`text-base text-black shrink`, {
                 fontFamily: "RobotoBold",
               })}
             >
-              {Object.keys(ride).length > 0
-                ? "Active ride"
-                : " Demand is very high"}
+              {hasActiveRide ? "Active ride" : demandText}
             </Text>
           </TouchableOpacity>
         </View>

@@ -486,7 +486,7 @@ const WalletScreen = () => {
                     ) : null}
                     {owed > 0 ? (
                       <Text style={tw.style(`text-white/90 text-sm mt-1`, { fontFamily: "RobotoMedium" })}>
-                        Commission owed: ₦{owed.toLocaleString()}
+                        Commission and service charges owed: ₦{owed.toLocaleString()}
                       </Text>
                     ) : null}
                     {clawback > 0 ? (

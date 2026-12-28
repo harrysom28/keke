@@ -414,6 +414,7 @@ export const WaitingView = ({
 
   const searchFareDisplay = useMemo(() => {
     const costValue =
+      (data as any)?.rider_total ??
       (data as any)?.fare?.totalFare ??
       (data as any)?.fare?.total_fare ??
       data?.cost ??
@@ -909,7 +910,7 @@ export const WaitingView = ({
                 <View style={tw`flex-1`}>
                   <Text style={styles.secureFareTitle}>Pay in cash</Text>
                   <Text style={styles.secureFareText}>
-                    Pay driver {formatCost(data?.cost)} in cash at end of trip.
+                    Pay driver {formatCost((data as any)?.rider_total ?? data?.cost)} in cash at end of trip.
                   </Text>
                 </View>
               </View>
@@ -921,7 +922,7 @@ export const WaitingView = ({
               <View style={tw`flex-1`}>
                 <Text style={styles.secureFareTitle}>Fare secured in wallet</Text>
                 <Text style={styles.secureFareText}>
-                  {formatCost(data?.cost)} is held in your wallet. Do not pay cash or
+                  {formatCost((data as any)?.rider_total ?? data?.cost)} is held in your wallet. Do not pay cash or
                   renegotiate with your driver.
                 </Text>
               </View>
@@ -954,7 +955,7 @@ export const WaitingView = ({
             <View style={styles.costRow}>
               <View>
                 <Text style={styles.costLabel}>Estimated Fare</Text>
-                <Text style={styles.costValue}>{formatCost(data?.cost)}</Text>
+                <Text style={styles.costValue}>{formatCost((data as any)?.rider_total ?? data?.cost)}</Text>
               </View>
               {(() => {
                 const vt = (data as any)?.vehicleType;

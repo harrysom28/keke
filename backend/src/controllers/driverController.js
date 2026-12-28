@@ -53,6 +53,8 @@ import {
 } from '../services/driverNotificationService.js';
 import RideOffer from '../models/RideOffer.js';
 import { isRideParticipant } from '../utils/rideParticipants.js';
+import { amountDueOf, driverCostOf } from '../utils/riderTotal.js';
+import { getNearbyDemand } from '../services/demandService.js';
 import mongoose from 'mongoose';
 import { offerUnassignedScheduledRide } from '../services/scheduledRideService.js';
 import {
@@ -1875,7 +1877,7 @@ export const acceptRide = asyncHandler(async (req, res) => {
     const { sendToUser } = await import('../services/notificationService.js');
     const driverUser = await User.findById(userId).select('name').lean();
     const driverName = driverUser?.name || 'Your driver';
-    const fareAmount = Math.round(Number(ride?.fare?.totalFare || 0));
+    const fareAmount = Math.round(amountDueOf(ride));
     const fareLabel = fareAmount.toLocaleString();
 
     await sendToUser(ride.rider._id, 'rider', {
@@ -1893,7 +1895,7 @@ export const acceptRide = asyncHandler(async (req, res) => {
 
     await sendToUser(ride.rider._id, 'rider', {
       title: 'Your fare is locked',
-      message: `Your fare of ₦${fareLabel} is fixed in the app. No cash needed at pickup.`,
+      message: `Your total of ₦${fareLabel} is fixed in the app. No cash needed at pickup.`,
       type: 'banner',
       priority: 'normal',
       screen: 'ride',
@@ -2742,7 +2744,6 @@ export const completeRide = asyncHandler(async (req, res) => {
   }
 
   const respondCompleted = async (completedRide) => {
-    const s = await getSettings();
     res.json({
       status: 'success',
       message: 'Ride completed successfully',
@@ -2750,8 +2751,8 @@ export const completeRide = asyncHandler(async (req, res) => {
         ride: formatRideForDriver(completedRide),
         fareBreakdown: {
           baseFare: completedRide.fare?.totalFare ?? 0,
-          serviceCharge: s?.fees?.riderServiceCharge ?? 100,
-          total: (completedRide.fare?.totalFare ?? 0) + (s?.fees?.riderServiceCharge ?? 100),
+          serviceCharge: completedRide.fare?.riderServiceCharge ?? 0,
+          total: amountDueOf(completedRide),
         },
       },
     });
@@ -3051,7 +3052,7 @@ export const confirmPayment = asyncHandler(async (req, res) => {
       const riderRef = ride.rider;
       const riderId = riderRef?._id?.toString?.() ?? riderRef?.toString?.();
       if (riderId) {
-        const amount = ride.fare?.totalFare ?? 0;
+        const amount = amountDueOf(ride);
         await safeTrigger(`private-user-${riderId}`, 'payment-confirmed', {
           rideId: ride._id.toString(),
           amount,
@@ -3074,6 +3075,15 @@ export const confirmPayment = asyncHandler(async (req, res) => {
       },
     },
   });
+});
+
+/**
+ * Riders waiting near the driver right now - GET /api/driver/demand
+ */
+export const getDriverDemand = asyncHandler(async (req, res) => {
+  const driver = await Driver.findOne({ user: req.user._id }).select('currentLocation vehicleDetails.vehicleType').lean();
+  if (!driver) throw new NotFoundError('Driver profile');
+  res.json({ status: 'success', data: await getNearbyDemand(driver) });
 });
 
 /**
@@ -3289,6 +3299,8 @@ const formatRideForDriver = (ride) => {
     status: clientStatus,
     internal_status: ride.status,
     fare: ride.fare?.totalFare || 0,
+    cost: String(driverCostOf(ride)),
+    service_charge: ride.fare?.riderServiceCharge ?? 0,
     payment_method: ride.paymentMethod,
     payment_status: ride.paymentStatus,
     distance: ride.distance?.value || 0,

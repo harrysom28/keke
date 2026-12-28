@@ -17,6 +17,8 @@ export type DriverReachabilityState = {
   };
 };
 
+const UNREADABLE = { status: "unknown" as const };
+
 /**
  * Live view of the three signals that determine whether this driver can
  * actually be matched + notified for a ride:
@@ -43,22 +45,27 @@ export function useDriverReachability(): DriverReachabilityState {
 
   const check = useCallback(async () => {
     try {
+      // Each on its own: one check that errors must not hide the other two.
       const [fg, bg, notif] = await Promise.all([
-        Location.getForegroundPermissionsAsync(),
-        Location.getBackgroundPermissionsAsync(),
-        Notifications.getPermissionsAsync(),
+        Location.getForegroundPermissionsAsync().catch(() => UNREADABLE),
+        Location.getBackgroundPermissionsAsync().catch(() => UNREADABLE),
+        Notifications.getPermissionsAsync().catch(() => UNREADABLE),
       ]);
 
-      const gps: ReachabilitySignal =
-        fg.status === Location.PermissionStatus.GRANTED ? "ok" : "fail";
+      const gps =
+        fg === UNREADABLE ? "unknown" : fg.status === Location.PermissionStatus.GRANTED ? "ok" : "fail";
       const push: ReachabilitySignal =
-        notif.status === Notifications.PermissionStatus.GRANTED
+        notif === UNREADABLE
+          ? "unknown"
+          : notif.status === Notifications.PermissionStatus.GRANTED
           ? "ok"
           : notif.status === Notifications.PermissionStatus.UNDETERMINED
             ? "warn"
             : "fail";
       const background: ReachabilitySignal =
-        bg.status === Location.PermissionStatus.GRANTED
+        bg === UNREADABLE
+          ? "warn" // cannot confirm rides will arrive with the app in the background
+          : bg.status === Location.PermissionStatus.GRANTED
           ? "ok"
           : fg.status === Location.PermissionStatus.GRANTED
             ? "warn"
@@ -67,9 +74,11 @@ export function useDriverReachability(): DriverReachabilityState {
       const overall: ReachabilitySignal =
         gps === "fail" || push === "fail" || background === "fail"
           ? "fail"
-          : gps === "warn" || push === "warn" || background === "warn"
+          : push === "warn" || background === "warn"
             ? "warn"
-            : "ok";
+            : gps === "unknown" || push === "unknown"
+              ? "unknown"
+              : "ok";
 
       setState({
         gps,

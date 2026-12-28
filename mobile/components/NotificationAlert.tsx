@@ -30,6 +30,9 @@ export default function NotificationAlert({
 
   const duration = payload?.duration_ms ?? 6000;
   const isCritical = payload?.priority === "critical";
+  // The parent passes a new function on every render, which must not restart the timer below.
+  const onDismissRef = useRef(onDismiss);
+  onDismissRef.current = onDismiss;
 
   useEffect(() => {
     if (!visible || !payload) {
@@ -47,18 +50,18 @@ export default function NotificationAlert({
         mass: 0.9,
       }),
       Animated.timing(overlayOpacity, {
-        toValue: isCritical ? 1 : 0.25,
+        toValue: isCritical ? 0.6 : 0.25,
         duration: 180,
         useNativeDriver: true,
       }),
     ]).start();
 
     const timer = setTimeout(() => {
-      onDismiss();
+      onDismissRef.current();
     }, duration);
 
     return () => clearTimeout(timer);
-  }, [duration, isCritical, onDismiss, overlayOpacity, payload, translateY, visible]);
+  }, [duration, isCritical, overlayOpacity, payload, translateY, visible]);
 
   const iconName = useMemo(() => {
     if (payload?.screen === "wallet") return "wallet-outline";

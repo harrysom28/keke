@@ -11,7 +11,7 @@ import { processCancellation } from '../services/escrowWalletService.js';
 import UserWalletTransaction from '../models/UserWalletTransaction.js';
 import { cache } from '../config/redis.js';
 import { createRequestedRide } from './rideController.js';
-import { riderTotalOf } from '../utils/riderTotal.js';
+import { driverCostOf, riderTotalOf } from '../utils/riderTotal.js';
 
 /**
  * Get scheduled bookings - GET /api/schedule/list-bookings
@@ -624,6 +624,7 @@ const formatScheduledRideResponse = (ride, isDriverView = false) => {
   };
 
   if (isDriverView) {
+    baseResponse.cost = driverCostOf(ride);
     baseResponse.passenger = ride.rider ? {
       user_id: ride.rider._id.toString(),
       name: ride.rider.name,

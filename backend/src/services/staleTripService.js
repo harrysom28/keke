@@ -25,6 +25,20 @@ const STALE_SEARCHING_MINUTES = 30;
  * as a no-show, refund the rider's escrow hold in full and free the driver.
  */
 const STALE_PRE_PICKUP_MINUTES = 12;
+/** A driver waiting at the pickup with a live phone is not a no-show. Give the rider this long to come out. */
+const MAX_PICKUP_WAIT_MINUTES = 30;
+
+/** The driver marked arrived, is still inside the wait limit, and their phone is still reporting. */
+async function isDriverWaitingAtPickup(ride) {
+  if (ride.status !== 'arrived' || !ride.driver || !ride.arrivedAt) return false;
+  if (Date.now() - new Date(ride.arrivedAt).getTime() > MAX_PICKUP_WAIT_MINUTES * 60 * 1000) return false;
+  return Boolean(
+    await Driver.exists({
+      _id: ride.driver,
+      'currentLocation.lastUpdated': { $gt: new Date(Date.now() - STALE_PRE_PICKUP_MINUTES * 60 * 1000) },
+    })
+  );
+}
 
 function stopRideAutomationTimers(rideId) {
   const id = rideId?.toString?.() || String(rideId || '');
@@ -350,6 +364,7 @@ class StaleTripService {
 
       for (const ride of stuckPrePickupRides) {
         try {
+          if (await isDriverWaitingAtPickup(ride)) continue;
           await autoCancelStuckPrePickupRide(ride, prePickupCutoff);
         } catch (err) {
           logger.error(`Failed to auto-cancel stuck ride ${ride?._id}: ${err.message}`);
@@ -479,7 +494,9 @@ async function autoCancelStuckPrePickupRide(ride, cutoff) {
         const { sendToUser } = await import('./notificationService.js');
         await sendToUser(driverDoc.user, 'driver', {
           title: 'Ride auto-cancelled',
-          message: `A ride was auto-cancelled by the system after ${STALE_PRE_PICKUP_MINUTES}m of no progress.`,
+          message: wasArrived
+            ? 'The trip never started, so it was cancelled. You can take new rides now.'
+            : `A ride was auto-cancelled by the system after ${STALE_PRE_PICKUP_MINUTES}m of no progress.`,
           type: 'alert',
           priority: 'normal',
           ride_id: rideId,

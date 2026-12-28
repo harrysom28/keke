@@ -882,6 +882,8 @@ const BookRideSheet = ({
             style={{ flex: 1, minHeight: 0 }}
             onContentSizeChange={(_, contentHeight) => {
               if (!contentHeight || contentHeight <= 0) return;
+              // The short search list is not the form's height.
+              if (searchPinned) return;
               // Header row + sheet vertical padding + button row, plus the footer reserve.
               const next = Math.round(contentHeight + 48 + 32 + 54 + footerPad);
               setMeasuredContent((prev) =>

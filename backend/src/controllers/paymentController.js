@@ -23,16 +23,12 @@ import { fulfilRideCardPayment, parsePaystackMetadata } from '../services/rideCa
 import { creditWalletFromPaystack } from '../services/walletFundingService.js';
 import WalletFundingTransaction from '../models/WalletFundingTransaction.js';
 import { creditRiderBalance, debitRiderBalance, getRiderBalance } from '../services/riderBalanceService.js';
+import { amountDueOf } from '../utils/riderTotal.js';
 
 // Initialize Stripe (if API key is provided)
 const stripe = process.env.STRIPE_SECRET_KEY
   ? new Stripe(process.env.STRIPE_SECRET_KEY, { apiVersion: '2023-10-16' })
   : null;
-
-/** What the rider owes for a ride: fare after any promo discount. */
-function rideChargeAmount(ride) {
-  return Number(ride.fare?.riderChargeTotal != null ? ride.fare.riderChargeTotal : ride.fare?.totalFare || 0);
-}
 
 /** Refuse a second payment, including when money is already held, charged on a card or was paid in cash. */
 function assertRideUnpaid(ride) {
@@ -68,7 +64,7 @@ export const initializePayment = asyncHandler(async (req, res) => {
   assertRideUnpaid(ride);
 
   // The server decides the price. The client's `amount` is accepted for old builds but never used.
-  const amount = rideChargeAmount(ride);
+  const amount = amountDueOf(ride);
   if (!(amount > 0)) {
     throw new ValidationError('This ride has no fare to pay');
   }
@@ -220,7 +216,7 @@ export const payForRideWithWallet = asyncHandler(async (req, res) => {
 
   assertRideUnpaid(ride);
 
-  const amount = rideChargeAmount(ride);
+  const amount = amountDueOf(ride);
   // Deduct from the rider wallet (one atomic, never-negative update; the key makes a second pay call a no-op)
   let debit;
   try {
@@ -489,8 +485,10 @@ export const initializeRideCardPayment = asyncHandler(async (req, res) => {
   const riderFare = Math.round(Number(
     ride.fare?.riderChargeTotal != null ? ride.fare.riderChargeTotal : ride.fare?.totalFare || 0
   ));
-  const breakdown = await calculateFareBreakdownFromSettings(fullFare);
-  const chargeAmount = Math.max(0, riderFare + Math.round(Number(breakdown?.riderServiceCharge || 0)));
+  // The charge quoted at booking; rides booked before it was recorded use today's.
+  const serviceCharge =
+    ride.fare?.riderServiceCharge ?? (await calculateFareBreakdownFromSettings(fullFare))?.riderServiceCharge;
+  const chargeAmount = Math.max(0, riderFare + Math.round(Number(serviceCharge || 0)));
   if (chargeAmount < 1) {
     throw new ValidationError('Invalid ride fare');
   }

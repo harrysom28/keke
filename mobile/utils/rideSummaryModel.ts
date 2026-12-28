@@ -65,18 +65,24 @@ export function mapRideToSummary(
   const fareBreakdown = r.fareBreakdown as Record<string, unknown> | undefined;
   const fareBreakdownApi = r.fare_breakdown as Record<string, unknown> | undefined;
 
-  const baseFare = toNumber(
-    fareBreakdown?.baseFare ??
-      fareBreakdownApi?.ride_fare ??
-      r.cost ??
-      fareObj?.totalFare ??
-      r.fare_amount
-  );
-
   const serviceCharge = toNumber(
     fareBreakdown?.serviceCharge ??
       fareBreakdownApi?.service_charge ??
+      r.service_charge ??
       fareObj?.riderServiceCharge
+  );
+
+  // `cost` is the whole amount to pay whenever the server also sends `service_charge`.
+  const costFare =
+    r.cost != null && r.service_charge != null
+      ? Math.max(0, toNumber(r.cost) - toNumber(r.service_charge))
+      : r.cost;
+  const baseFare = toNumber(
+    fareBreakdown?.baseFare ??
+      fareBreakdownApi?.ride_fare ??
+      costFare ??
+      fareObj?.totalFare ??
+      r.fare_amount
   );
 
   const summed = baseFare + serviceCharge;
@@ -146,7 +152,7 @@ export function mapRideToSummary(
     typeof distanceRaw === "object" && distanceRaw !== null && "text" in distanceRaw
       ? String((distanceRaw as { text?: string }).text ?? "")
       : typeof distanceRaw === "number"
-        ? `${distanceRaw} km`
+        ? `${Math.round(distanceRaw * 10) / 10} km`
         : typeof distanceRaw === "string"
           ? distanceRaw
           : undefined;

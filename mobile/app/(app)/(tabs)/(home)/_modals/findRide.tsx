@@ -552,7 +552,8 @@ const FindRideSheet = ({ bottomSheetRef, getActiveRide, onRideBooked, onSheetClo
             action={(vehicle: TVehicle, paymentMethod: string, promoCode?: string) => {
               // Extract pricing data
               const vehicleWithPricing = vehicle as any;
-              const cost = vehicleWithPricing?.cost;
+              // What the rider will pay: fare after any promo, plus the service charge.
+              const cost = vehicleWithPricing?.amount_due || vehicleWithPricing?.cost;
               const distance = vehicleWithPricing?.distance;
               const duration = vehicleWithPricing?.duration;
               

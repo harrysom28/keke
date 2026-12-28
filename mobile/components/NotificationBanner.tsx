@@ -24,6 +24,10 @@ export default function NotificationBanner({
   const insets = useSafeAreaInsets();
   const translateY = useRef(new Animated.Value(-90)).current;
 
+  // The parent passes a new function on every render, which must not restart the timer below.
+  const onDismissRef = useRef(onDismiss);
+  onDismissRef.current = onDismiss;
+
   useEffect(() => {
     if (!visible || !payload) {
       translateY.setValue(-90);
@@ -43,13 +47,13 @@ export default function NotificationBanner({
         useNativeDriver: true,
       }).start(({ finished }) => {
         if (finished) {
-          onDismiss();
+          onDismissRef.current();
         }
       });
     }, payload.duration_ms ?? 5000);
 
     return () => clearTimeout(timer);
-  }, [onDismiss, payload, translateY, visible]);
+  }, [payload, translateY, visible]);
 
   if (!payload) {
     return null;

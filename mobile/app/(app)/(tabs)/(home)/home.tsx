@@ -258,7 +258,7 @@ export default function HomeScreen() {
   /** Dedupe heavy UI (sheet open, map fit, trigger) when active-ride polls return the same logical state */
   const lastActiveRideUiKeyRef = useRef<string>("");
   /** Skip first notificationEvent effect run so rehydrated stale latest_notification does not toast or trigger ride refresh */
-  const notificationEventMountGuardRef = useRef(false);
+  const handledNotificationRef = useRef(notificationEvent);
   /** Set to true right after confirm-ride succeeds so a null active-ride response doesn't immediately
    *  wipe state — the DB write may still be propagating (replica lag) or the first poll fires too fast. */
   const justBookedRef = useRef(false);
@@ -2580,10 +2580,9 @@ export default function HomeScreen() {
   };
 
   useEffect(() => {
-    if (!notificationEventMountGuardRef.current) {
-      notificationEventMountGuardRef.current = true;
-      return;
-    }
+    // Once per notification: handling one can change this effect's own callbacks and run it again.
+    if (handledNotificationRef.current === notificationEvent) return;
+    handledNotificationRef.current = notificationEvent;
     logger.debug("Notification event received", { event: notificationEvent });
     const notifSubType =
       notificationEvent?.data?.sub_type ??
@@ -2892,7 +2891,8 @@ export default function HomeScreen() {
           visibleAreaRef={visibleAreaRef}
           etaLabel={showPickupRouteEta && !riderMatched && eta ? eta : null}
           arriveByLabel={
-            showPickupRouteEta && (!riderMatched || tripUnderWay) && routeArriveBy ? `Arrive by ${routeArriveBy}` : null
+            // Worked out as if leaving now, so it is wrong for a ride being scheduled.
+            showPickupRouteEta && !bookRideSheetOpen && (!riderMatched || tripUnderWay) && routeArriveBy ? `Arrive by ${routeArriveBy}` : null
           }
         />
 

@@ -45,6 +45,8 @@ interface Props {
 }
 
 interface VehicleWithPricing extends TVehicle {
+  /** What the rider pays for this vehicle, set when they request it. */
+  amount_due?: number;
   cost?: number | null;
   distance?: { text: string; value: number; unit: string } | string;
   duration?: { text: string; value: number; unit: string } | string;
@@ -119,6 +121,12 @@ function priceAfterPromo(original: number, quote: PromoQuote | null) {
 
 const REQUEST_RIDE_BUTTON_HEIGHT = 44;
 
+/** The service charge inside a vehicle's quoted total. */
+const serviceChargeOf = (vehicle: VehicleWithPricing | null) => {
+  const { riderTotal, totalFare } = vehicle?.fareDetail ?? {};
+  return riderTotal != null && totalFare != null ? Math.max(0, riderTotal - totalFare) : 0;
+};
+
 const SelectVehicleViewComponent = ({ action, back, maxContentHeight, footerReserve }: Props) => {
   const insets = useCombinedSafeInsets();
   const [listViewportHeight, setListViewportHeight] = useState(0);
@@ -155,7 +163,11 @@ const SelectVehicleViewComponent = ({ action, back, maxContentHeight, footerRese
     const cost = selectedVehicle.cost;
     return typeof cost === "number" ? cost : Number(cost || 0);
   }, [selectedVehicle]);
-  const payableSelectedFare = promoQuote ? priceAfterPromo(selectedFareTotal, promoQuote) : selectedFareTotal;
+  // A promo comes off the fare, never off the service charge.
+  const selectedServiceCharge = serviceChargeOf(selectedVehicle);
+  const payableSelectedFare = promoQuote
+    ? priceAfterPromo(selectedFareTotal - selectedServiceCharge, promoQuote) + selectedServiceCharge
+    : selectedFareTotal;
   const walletInsufficientForSelectedFare =
     walletAvailableBalance != null &&
     payableSelectedFare > 0 &&
@@ -544,6 +556,7 @@ const SelectVehicleViewComponent = ({ action, back, maxContentHeight, footerRese
   const renderVehicleItem = useCallback(({ item: vehicle }: { item: VehicleWithPricing }) => {
     const originalPrice = vehicle.cost ?? 0;
     const finalPrice = promoQuote ? priceAfterPromo(originalPrice, promoQuote) : originalPrice;
+    const serviceCharge = serviceChargeOf(vehicle);
     const hasDiscount = promoApplied && originalPrice !== finalPrice;
     const isSelected = selectedVehicle?.vehicle_id === vehicle.vehicle_id;
 
@@ -602,9 +615,9 @@ const SelectVehicleViewComponent = ({ action, back, maxContentHeight, footerRese
                 styles.price,
                 vehicle.surgeMultiplier && vehicle.surgeMultiplier > 1 && styles.surgePrice
               ]}>
-                {formatPrice(finalPrice)}
+                {formatPrice(finalPrice + serviceCharge)}
               </Text>
-              {hasDiscount && <Text style={styles.oldPrice}>{formatPrice(originalPrice)}</Text>}
+              {hasDiscount && <Text style={styles.oldPrice}>{formatPrice(originalPrice + serviceCharge)}</Text>}
               <Text style={styles.breakdownHint}>Tap for details</Text>
             </TouchableOpacity>
           )}
@@ -819,7 +832,7 @@ const SelectVehicleViewComponent = ({ action, back, maxContentHeight, footerRese
                 });
                 return;
               }
-              action(selectedVehicle, selectedPayment, promoCode || undefined);
+              action({ ...selectedVehicle, amount_due: payableSelectedFare } as VehicleWithPricing, selectedPayment, promoCode || undefined);
             }}
             activeOpacity={0.8}
           >

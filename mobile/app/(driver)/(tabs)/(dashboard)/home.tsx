@@ -13,6 +13,7 @@ import {
   TouchableOpacity,
   Vibration,
   View,
+  ScrollView,
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { AntDesign, MaterialCommunityIcons } from "@expo/vector-icons";
@@ -137,7 +138,7 @@ const Home = () => {
   const [onlineGateMessage, setOnlineGateMessage] = useState("");
   const { user } = useSelector(AuthState);
   const dispatch = useDispatch();
-  const notificationEventMountGuardRef = useRef(false);
+  const handledNotificationRef = useRef(notificationEvent);
   const lastTripEndedSeqRef = useRef(0);
 
   /** Session flag from backend; can stay true while on a job. */
@@ -825,10 +826,9 @@ const Home = () => {
     "chat_message",
   ];
   useEffect(() => {
-    if (!notificationEventMountGuardRef.current) {
-      notificationEventMountGuardRef.current = true;
-      return;
-    }
+    // Once per notification: handling one can change this effect's own callbacks and run it again.
+    if (handledNotificationRef.current === notificationEvent) return;
+    handledNotificationRef.current = notificationEvent;
     if (!notificationEvent?.body) return;
     const subType = notificationEvent?.data?.subType ?? notificationEvent?.data?.sub_type ?? "";
     if (subType === "ride_requested") {
@@ -1025,7 +1025,12 @@ const Home = () => {
           </View>
         )}
 
-        <View style={tw`mt-6 px-4`}>
+        {/* Scrolls above the buttons, which would otherwise cover the next booking on small phones. */}
+        <ScrollView
+          style={{ flex: 1 }}
+          contentContainerStyle={tw`pt-6 px-4 pb-4`}
+          showsVerticalScrollIndicator={false}
+        >
           <Text
             style={tw.style(`text-[16px] text-black`, {
               fontFamily: "RobotoBold",
@@ -1279,13 +1284,9 @@ const Home = () => {
               </View>
             </TouchableOpacity>
           )}
-        </View>
+        </ScrollView>
 
-        <View
-          style={tw.style(
-            `flex-col gap-y-2 absolute bottom-6 px-6 right-0 left-0 `
-          )}
-        >
+        <View style={tw`flex-col gap-y-2 px-6 pt-2 pb-6`}>
           {Object.keys(activeRide).length > 0 ? (
             <TouchableOpacity
               onPress={() => router.push("/(driver)/(tabs)/(dashboard)/home-map")}

@@ -191,6 +191,7 @@ router.post(
 // Ride management
 router.get('/rides/pending', driverController.getPendingRides);
 router.get('/rides/current-offer', driverController.getCurrentRideOffer);
+router.get('/demand', driverController.getDriverDemand);
 router.post('/rides/ack-request', requireDriverApproved, validationRules.ackRideOffer, validate, driverController.ackRideOffer);
 router.post('/rides/accept', requireDriverApproved, validationRules.acceptRide, validate, driverController.acceptRide);
 router.post('/rides/cancel', validationRules.rejectRide, validate, driverController.rejectRide);

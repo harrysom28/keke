@@ -37,7 +37,7 @@ import {
   EscrowWalletError,
 } from '../services/escrowWalletService.js';
 import { assertPaymentMethodEnabled } from '../services/paymentMethodsService.js';
-import { riderTotalOf } from '../utils/riderTotal.js';
+import { amountDueOf, driverCostOf, riderTotalOf } from '../utils/riderTotal.js';
 import { resolvePromoCodeForRide, riderFareAfterDiscount } from '../services/promoCodeService.js';
 import SupportTicket from '../models/SupportTicket.js';
 import { logRideAudit } from '../services/rideAuditLogService.js';
@@ -211,6 +211,9 @@ export async function createRequestedRide(req, res) {
     escrowBreakdown = await calculateFareBreakdownFromSettings(totalFare);
   }
 
+  // Every ride carries the service charge. Cash riders pay it to the driver, who owes it to the platform.
+  const { riderServiceCharge } = escrowBreakdown ?? (await calculateFareBreakdownFromSettings(totalFare));
+
   // Create ride request with normalized coordinates
   const rideData = {
     rider: riderId,
@@ -237,8 +240,8 @@ export async function createRequestedRide(req, res) {
       surgeMultiplier: fareWithSurge.surgeMultiplier,
       totalFare,
       riderChargeTotal,
+      riderServiceCharge,
       ...(escrowBreakdown && {
-        riderServiceCharge: escrowBreakdown.riderServiceCharge,
         platformRevenue: escrowBreakdown.platformFee,
         driverNetAmount: escrowBreakdown.driverEarning,
       }),
@@ -533,8 +536,7 @@ export const getFareEstimatePreview = asyncHandler(async (req, res) => {
     throw new ValidationError('originLat, originLng, destLat, destLng must be valid numbers');
   }
 
-  // Not lean(): the fare at booking is worked out from a full document, whose schema defaults
-  // change the minimum fare. The preview must show what will be charged.
+  // Not lean(): booking works the fare out from a full document, and the preview must match it.
   let vehicleType = await VehicleType.findOne({
     isActive: true,
     $or: [
@@ -1303,10 +1305,12 @@ export const getRideDetails = asyncHandler(async (req, res) => {
   if (isRider) {
     const fare = ride.fare?.totalFare ?? 0;
     const serviceCharge = ride.fare?.riderServiceCharge ?? 0;
+    const discount = Math.max(0, fare - Number(ride.fare?.riderChargeTotal ?? fare));
     base.fare_breakdown = {
       ride_fare: fare,
       service_charge: serviceCharge,
-      total_paid: fare + serviceCharge,
+      promo_discount: discount,
+      total_paid: fare - discount + serviceCharge,
       currency: normalizeRideCurrency(ride.fare?.currency),
     };
     base.driver = ride.driver
@@ -1412,7 +1416,9 @@ const formatRideResponse = async (ride) => {
       name: ride.dropoffLocation.name || null, // Return null if name is missing, don't fallback to address
       address: ride.dropoffLocation.address || '', // Always return address
     },
-    cost: ride.fare.totalFare.toString(),
+    // Installed apps show `cost` as the amount to pay.
+    cost: String(amountDueOf(ride)),
+    service_charge: ride.fare.riderServiceCharge ?? 0,
     rider_total: riderTotalOf(ride),
     payment_type: ride.paymentMethod,
     payment_status: ride.paymentStatus,
@@ -1638,7 +1644,8 @@ const formatDriverRideResponse = (ride) => {
       name: ride.dropoffLocation.name || null, // Return null if name is missing, don't fallback to address
       address: ride.dropoffLocation.address || '', // Always return address
     },
-    cost: ride.fare.totalFare.toString(),
+    cost: String(driverCostOf(ride)),
+    service_charge: ride.fare.riderServiceCharge ?? 0,
     rider_total: riderTotalOf(ride),
     payment_type: ride.paymentMethod,
     payment_status: ride.paymentStatus,

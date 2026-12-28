@@ -319,8 +319,8 @@ const Bookings = () => {
       passenger: booking.passenger || booking.rider || null,
       vehicle_type: booking.vehicle_type?.name || booking.vehicle_type?.display_name || booking.vehicle_type || null,
       cost: (() => {
-        if (typeof booking.fare === 'number') return String(booking.fare);
         if (typeof booking.cost === 'number') return String(booking.cost);
+        if (typeof booking.fare === 'number') return String(booking.fare);
         if (booking.cost && typeof booking.cost === 'object' && booking.cost.totalFare) {
           return String(booking.cost.totalFare);
         }

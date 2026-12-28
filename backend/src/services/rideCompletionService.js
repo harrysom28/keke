@@ -7,6 +7,7 @@ import { learnFromRide } from './placeIntelligence.js';
 import { getSettings } from './settingsService.js';
 import { measureDropoff } from '../utils/dropoffProximity.js';
 import { safeTrigger } from './pusherService.js';
+import { amountDueOf } from '../utils/riderTotal.js';
 
 /**
  * Shared "driver side" trip completion.
@@ -185,7 +186,7 @@ export async function finalizeDriverCompletion(
 
   try {
     const { sendToUser } = await import('./notificationService.js');
-    const fareAmount = Math.round(Number(ride?.fare?.totalFare || payment?.amount || 0));
+    const fareAmount = Math.round(amountDueOf(ride) || Number(payment?.amount) || 0);
     const driverEarnings = Math.round(Number(ride?.fare?.driverNetAmount ?? ride?.fare?.totalFare ?? 0));
     const isCashRide = String(ride.paymentMethod || '').toLowerCase() === 'cash';
 

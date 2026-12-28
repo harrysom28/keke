@@ -10,6 +10,7 @@ import { creditRideEarning, accrueCommissionDebt, creditPromoSubsidy } from './w
 import { settleRide as escrowSettleRide } from './escrowWalletService.js';
 import UserWalletTransaction from '../models/UserWalletTransaction.js';
 import { debitRiderBalance, ensureRiderWallet } from './riderBalanceService.js';
+import { amountDueOf } from '../utils/riderTotal.js';
 
 // Initialize Stripe (if API key is provided)
 const stripe = process.env.STRIPE_SECRET_KEY
@@ -48,8 +49,8 @@ export async function applyRideEarningToWallet(ride) {
 /**
  * Cash ride: driver collected the full fare (incl. commission) in cash. Compute
  * commission at the SAME rate as in-app rides, record it on the ride for
- * reporting, and add it to the driver's outstanding commission debt instead of
- * crediting the wallet. Idempotent via ride.fare.commissionAmount.
+ * reporting, and add it (with the service charge) to the driver's outstanding
+ * commission debt instead of crediting the wallet. Idempotent via ride.fare.commissionAmount.
  */
 export async function accrueCashCommissionDebt(ride) {
   const driverId = ride.driver?._id || ride.driver;
@@ -76,10 +77,12 @@ export async function accrueCashCommissionDebt(ride) {
   ride.fare.platformRevenue = platformRevenue;
   await ride.save();
 
-  await accrueCommissionDebt(driverId, commissionAmount, ride._id, currency);
+  // The service charge is the platform's too, and the driver was handed it in cash.
+  const serviceCharge = Math.max(0, Number(ride.fare.riderServiceCharge) || 0);
+  await accrueCommissionDebt(driverId, commissionAmount + serviceCharge, ride._id, currency);
   if (promoSubsidy > 0) await creditPromoSubsidy(driverId, promoSubsidy, ride._id, currency);
   logger.info(
-    `Cash commission accrued as debt: driver ${driverId}, commission ${commissionAmount} (ride ${ride._id})`
+    `Cash commission accrued as debt: driver ${driverId}, commission ${commissionAmount}, service charge ${serviceCharge} (ride ${ride._id})`
   );
 }
 
@@ -99,9 +102,7 @@ export const processRidePayment = async (ride) => {
 
     const paymentMethod = ride.paymentMethod;
     const settlementFare = Number(ride.fare?.totalFare) || 0;
-    const riderCharged = ride.fare?.riderChargeTotal != null
-      ? Number(ride.fare.riderChargeTotal)
-      : settlementFare;
+    const riderCharged = amountDueOf(ride);
     const rider = await User.findById(ride.rider);
     const driver = await Driver.findById(ride.driver);
 
