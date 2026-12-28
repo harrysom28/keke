@@ -2,13 +2,11 @@ import {
   AppDetailsState,
   setAppData,
   setRideUtils,
-  setSubscriptionUtils,
 } from "@/store/AppSlice";
 import {
   DRIVER_ACTIVE_RIDE,
   DRIVER_CONFIRM_PAYMENT,
   DRIVER_PASSENGER_LOCATION,
-  LOCATION_UPDATE,
 } from "@/constants";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import {
@@ -20,6 +18,7 @@ import {
   TouchableOpacity,
   Vibration,
   View,
+  useWindowDimensions,
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import MapView, { Marker, Polyline, PROVIDER_GOOGLE } from "react-native-maps";
@@ -33,7 +32,6 @@ import React, {
   useRef,
   useState,
 } from "react";
-import { debounce } from "@/utils/debounce";
 import { useDispatch, useSelector } from "react-redux";
 
 import { AppContext } from "@/app/context";
@@ -41,13 +39,12 @@ import { AuthState } from "@/store/AuthSlice";
 import { BottomSheetMethods } from "@devvie/bottom-sheet";
 import EmergencyModal from "@/app/(app)/(tabs)/(home)/_modals/emergencyModal";
 import { useDriverRoute } from "@/hooks/useRoute";
-import NewRide from "./_modals/newRide";
-import PayChangeSheet from "./_modals/payChange";
+import NewRide, { TRIP_SHEET_MAX_RATIO } from "./_modals/newRide";
+import { frameMap } from "@/utils/frameMap";
 import RateRiderModal from "./_modals/rateRider";
 import TripCompletedModal from "@/shared/modal/tripCompleted";
 import { Portal } from "@gorhom/portal";
 import { TDriverActiveRide } from "@/types";
-import axios from "axios";
 import {
   getActiveRideId,
   getRideStatusLower,
@@ -57,12 +54,16 @@ import {
 } from "@/utils/activeRidePayload";
 import { getGreeting } from "@/lib/getGreeting";
 import { router } from "expo-router";
-import { getErrorMessage, isRateLimitError } from "@/utils/errorHandler";
+import { getErrorMessage } from "@/utils/errorHandler";
 import { safeShowMessage } from "@/utils/safeShowMessage";
 import tw from "@/lib/tailwind";
 import { useCurrentLocation } from "@/hooks/useCurrentLocation";
 import { useIsFocused } from "@react-navigation/native";
 import apiClient from "@/utils/apiClient";
+import { isTemporaryFailure } from "@/utils/connectivity";
+import { useOnResume } from "@/hooks/useConnectivity";
+import { useThrottledLocationUpdate } from "@/hooks/useThrottledLocationUpdate";
+import { useNearbyDemand } from "@/hooks/useNearbyDemand";
 import usePusherChannel from "@/hooks/usePusherChannel";
 import Svg, { Path } from "react-native-svg";
 import {
@@ -104,8 +105,8 @@ interface IPosition {
 
 export default function HomeScreen() {
   const insets = useSafeAreaInsets();
+  const { height: windowHeight } = useWindowDimensions();
   const {
-    subscription,
     unread_count,
     driverPendingRideOffer,
     driverRideOfferPusherPayload,
@@ -138,7 +139,6 @@ export default function HomeScreen() {
   // ref
 
   const newRideSheetRef = useRef<BottomSheetMethods>(null);
-  const payChangeSheetRef = useRef<BottomSheetMethods>(null);
   const [ride, setRide] = useState<Partial<TDriverActiveRide>>({});
   const [tripSummary, setTripSummary] = useState<{
     rideId: string;
@@ -189,6 +189,9 @@ export default function HomeScreen() {
       .catch(() => {});
   }, [isFocused]);
 
+  const hasActiveRide = Object.keys(ride).length > 0;
+  const demandText = useNearbyDemand(isFocused && sessionOnline && !hasActiveRide, sessionOnline);
+
   // Location heartbeats: useDriverSession in driver/_layout (background + 30s).
   const mapRegion = hasValidLocation && location
     ? {
@@ -198,22 +201,8 @@ export default function HomeScreen() {
       }
     : null; // Used only as initialRegion fallback
 
-  // Center map on actual GPS location when it becomes available
-  useEffect(() => {
-    if (hasValidLocation && location && mapRef.current) {
-      console.log("🗺️ Driver map: Centering on GPS location:", {
-        latitude: location.latitude,
-        longitude: location.longitude,
-        accuracy: `${location.accuracy?.toFixed(0)}m`,
-      });
-
-      mapRef.current.animateToRegion({
-        latitude: location.latitude,
-        longitude: location.longitude,
-        ...mapDelta,
-      }, 500);
-    }
-  }, [hasValidLocation, location?.latitude, location?.longitude, location?.accuracy]);
+  /** The driver moved the map by hand: stop following until they tap the recentre button. */
+  const [following, setFollowing] = useState(true);
   const [maps, setMaps] = useState({
     origin: { latitude: 0, longitude: 0 },
     destination: { latitude: 0, longitude: 0 },
@@ -227,6 +216,18 @@ export default function HomeScreen() {
     Object.keys(ride).length > 0 &&
     ride?.status !== "cancelled" &&
     ride?.status !== "completed";
+  const centreOnDriver = useCallback(() => {
+    if (!hasValidLocation || !location) return;
+    mapRef.current?.animateToRegion(
+      { latitude: location.latitude, longitude: location.longitude, ...mapDelta },
+      500
+    );
+  }, [hasValidLocation, location?.latitude, location?.longitude]);
+  // Follow the driver only while there is no trip: during one the route sets the view.
+  useEffect(() => {
+    if (following && !hasRoute) centreOnDriver();
+  }, [following, hasRoute, centreOnDriver]);
+
   const driverCoord =
     hasValidLocation && location
       ? { latitude: location.latitude, longitude: location.longitude }
@@ -254,29 +255,38 @@ export default function HomeScreen() {
   // Bumped by ride-channel events so the End Trip sheets in NewRide can react.
   const [tripCompletedKick, setTripCompletedKick] = useState(0);
   const [dropoffDeclinedKick, setDropoffDeclinedKick] = useState(0);
-  const routeFittedRef = useRef(false);
+  /** What the map was last framed for, so it moves once per change and not on every GPS fix. */
+  const routeFittedRef = useRef("");
+  const [mapSize, setMapSize] = useState({ width: 0, height: 0 });
+  const [tripSheetOpen, setTripSheetOpen] = useState(false);
+  /** Trip id + status the map and sheet were last arranged for. */
+  const shownTripKeyRef = useRef("");
 
+  // The part of the map the header, trip banner and trip sheet leave uncovered.
+  const coveredTop = insets.top + 126;
+  const coveredBottom =
+    hasRoute && tripSheetOpen && mapSize.height > 0
+      ? Math.max(
+          0,
+          Math.min(
+            windowHeight * TRIP_SHEET_MAX_RATIO - (windowHeight - mapSize.height),
+            mapSize.height - coveredTop - 80
+          )
+        )
+      : 0;
+  // Show the driver together with the next stop; again when the stop or the free space changes.
   useEffect(() => {
-    if (
-      routeCoords.length > 0 &&
-      mapRef.current &&
-      !routeFittedRef.current
-    ) {
-      routeFittedRef.current = true;
-      mapRef.current.fitToCoordinates(routeCoords, {
-        edgePadding: { top: 100, right: 60, bottom: 200, left: 60 },
-        animated: true,
-      });
-    }
-  }, [routeCoords]);
-
-  const prevTripStartedRef = useRef(tripStarted);
-  useEffect(() => {
-    if (prevTripStartedRef.current !== tripStarted) {
-      routeFittedRef.current = false;
-      prevTripStartedRef.current = tripStarted;
-    }
-  }, [tripStarted]);
+    if (!mapReady || !hasRoute || !mapSize.height) return;
+    const fitKey = `${ride?.ride_id}|${tripStarted}|${Math.round(coveredBottom)}|${!!driverCoord}`;
+    if (routeFittedRef.current === fitKey) return;
+    const framed = frameMap(
+      mapRef.current,
+      driverCoord ?? maps.origin,
+      driverCoord ? routeWaypoint : maps.destination,
+      { width: mapSize.width, height: mapSize.height - coveredTop - coveredBottom }
+    );
+    if (framed) routeFittedRef.current = fitKey;
+  }, [mapReady, hasRoute, mapSize, ride?.ride_id, tripStarted, coveredTop, coveredBottom, driverCoord, routeWaypoint, maps]);
 
   useEffect(() => {
     if (!pendingOpenChatRideId || !ride?.ride_id) return;
@@ -288,14 +298,11 @@ export default function HomeScreen() {
   const [routeKey, setRouteKey] = useState(0);
 
   const animateToMapDirections = (item: Partial<TDriverActiveRide>) => {
-    let mapDelta = { latitudeDelta: 0.07, longitudeDelta: 0.07 };
     let origin = {
       latitude: parseFloat(item?.origin?.lat?.toString() as string),
       longitude: parseFloat(item?.origin?.long?.toString() as string),
-      ...mapDelta,
     };
 
-    mapRef.current?.animateToRegion({ ...origin, ...mapDelta });
     setMaps({
       origin,
       destination: {
@@ -313,7 +320,7 @@ export default function HomeScreen() {
   }, [isFocused]);
 
   const getActiveRide = () => {
-    axios
+    apiClient
       .get(DRIVER_ACTIVE_RIDE, apiConfig)
       .then(({ data }) => {
         console.log(data?.data, "ar");
@@ -328,6 +335,8 @@ export default function HomeScreen() {
         const rideRecord = rideData as Record<string, unknown>;
 
         const clearDriverMapActiveRide = () => {
+          shownTripKeyRef.current = "";
+          setFollowing(true);
           newRideSheetRef.current?.close();
           setRide({});
           setMaps({
@@ -335,7 +344,7 @@ export default function HomeScreen() {
             destination: { latitude: 0, longitude: 0 },
           });
           setRouteKey((prev) => prev + 1);
-          routeFittedRef.current = false;
+          routeFittedRef.current = "";
           if (hasValidLocation && mapRef.current) {
             setTimeout(() => {
               mapRef.current?.animateToRegion(
@@ -407,8 +416,15 @@ export default function HomeScreen() {
         }
 
         setRide(rideData as Partial<TDriverActiveRide>);
-        animateToMapDirections(rideData as Partial<TDriverActiveRide>);
-        newRideSheetRef.current?.open();
+        // Refreshes are frequent. Move the map and raise the sheet only when the trip itself
+        // changed, so a driver who minimised the sheet keeps their view of the road.
+        const tripKey = `${rideId}|${rideStatus}`;
+        if (shownTripKeyRef.current !== tripKey) {
+          shownTripKeyRef.current = tripKey;
+          routeFittedRef.current = "";
+          animateToMapDirections(rideData as Partial<TDriverActiveRide>);
+          newRideSheetRef.current?.open();
+        }
         dispatch(setAppData({ driverPendingRideOffer: false }));
       })
       .catch((err) => {
@@ -418,7 +434,8 @@ export default function HomeScreen() {
           console.log('Resource not found (404) - silently handling');
           return;
         }
-        if (isRateLimitError(err)) {
+        // The trip on screen stays; useOnResume asks again once there is a signal.
+        if (isTemporaryFailure(err)) {
           return;
         }
         const errorMessage = getErrorMessage(err, 'An error occurred. Please try again.');
@@ -439,7 +456,7 @@ export default function HomeScreen() {
       return;
     }
     setConfirmingPayment(true);
-    axios
+    apiClient
       .post(DRIVER_CONFIRM_PAYMENT, { rideId: tripSummary.rideId }, apiConfig)
       .then(({ data }) => {
         safeShowMessage({ type: "success", message: data?.message ?? "Payment confirmed" });
@@ -457,9 +474,16 @@ export default function HomeScreen() {
 
   useEffect(() => {
     if (!isFocused) return;
+    shownTripKeyRef.current = "";
     getActiveRide();
     getLocations();
   }, [isFocused]);
+
+  useOnResume(() => {
+    if (!isFocused) return;
+    getActiveRide();
+    getLocations();
+  });
 
   const onMapReady = () => {
     console.log('✅ Driver map ready');
@@ -496,7 +520,7 @@ export default function HomeScreen() {
   };
 
   const getLocations = () => {
-    axios
+    apiClient
       .get(DRIVER_PASSENGER_LOCATION, apiConfig)
       .then(({ data }) => {
         console.log('Passenger locations response:', data?.data);
@@ -526,8 +550,7 @@ export default function HomeScreen() {
           return;
         }
 
-        if (isRateLimitError(err)) {
-          setNearby([]);
+        if (isTemporaryFailure(err)) {
           return;
         }
         
@@ -562,93 +585,15 @@ export default function HomeScreen() {
     getActiveRide();
   }, [notificationEvent]);
 
-  const UpdateLocation = useCallback((location: {
-    name?: string;
-    lat: number;
-    long: number;
-  }) => {
-    axios
-      .patch(LOCATION_UPDATE, {
-        latitude: location.lat,
-        longitude: location.long,
-        address: location.name ?? '',
-      }, apiConfig)
-      .catch((err) => {
-        console.log(err?.response?.data);
-
-        // Silently handle 404 errors (driver profile not found, etc.)
-        if (err?.response?.status === 404) {
-          console.log('Resource not found (404) - silently handling');
-          return;
-        }
-        if (isRateLimitError(err)) {
-          return;
-        }
-        const errorMessage = getErrorMessage(err, 'An error occurred. Please try again.');
-        safeShowMessage({
-          type: "danger",
-          message: errorMessage,
-        });
-      });
-  }, [apiConfig]);
-
-  // Debounced location update to prevent rate limiting
-  const debouncedUpdateLocation = useMemo(
-    () => debounce((loc: { name?: string; lat: number; long: number }) => {
-      UpdateLocation(loc);
-    }, 12_000),
-    [UpdateLocation]
-  );
-
+  // On a trip the rider watches the driver move, so report every few seconds. Otherwise the
+  // 30 s heartbeat in useDriverSession is enough.
+  const reportLocation = useThrottledLocationUpdate();
   useEffect(() => {
-    if (!isFocused) return;
     const lat = location?.latitude;
-    const lng = location?.longitude;
-    if (lat == null || lng == null || lat === 0 || lng === 0 || isNaN(lat) || isNaN(lng)) {
-      return;
-    }
-    debouncedUpdateLocation({
-      name: address?.formattedAddress ?? "",
-      lat,
-      long: lng,
-    });
-  }, [location?.latitude, location?.longitude, address?.formattedAddress, isFocused, debouncedUpdateLocation]);
-
-  usePusherChannel({
-    channel: `private-passenger_cancelled`,
-    visible: !subscription.passenger_cancelled,
-    onSubscriptionSucceeded: () => {
-      dispatch(setSubscriptionUtils({ passenger_cancelled: true }));
-    },
-    onEvent: (event) => {
-      console.log(`Event received: ${event}`);
-      safeShowMessage({
-        type: "danger",
-        message: "Passenger has cancelled the ride",
-      });
-      dispatch(setAppData({ driverTripEndedSeq: Date.now() }));
-      // Clear map immediately
-      setMaps({
-        origin: { latitude: 0, longitude: 0 },
-        destination: { latitude: 0, longitude: 0 },
-      });
-      setRouteKey((prev) => prev + 1);
-      routeFittedRef.current = false;
-      setRide({});
-      newRideSheetRef.current?.close();
-      // Center map on user location
-      if (hasValidLocation && mapRef.current) {
-        setTimeout(() => {
-          mapRef.current?.animateToRegion({
-            latitude: location.latitude,
-            longitude: location.longitude,
-            ...mapDelta,
-          }, 500);
-        }, 100);
-      }
-      getActiveRide();
-    },
-  });
+    const long = location?.longitude;
+    if (!isFocused || !hasRoute || !hasValidLocation || !lat || !long) return;
+    void reportLocation({ name: address?.formattedAddress ?? undefined, lat, long });
+  }, [location?.latitude, location?.longitude, address?.formattedAddress, isFocused, hasRoute, hasValidLocation, reportLocation]);
 
   const activeDriverRideChannel = useMemo(() => {
     const id = ride?.ride_id;
@@ -701,6 +646,7 @@ export default function HomeScreen() {
           tripCompletedSignal={tripCompletedKick}
           dropoffDeclinedSignal={dropoffDeclinedKick}
           chatOpenSignal={chatOpenKick}
+          onSheetOpenChange={setTripSheetOpen}
           onOfferResolved={() =>
             dispatch(setAppData({ driverPendingRideOffer: false }))
           }
@@ -708,12 +654,6 @@ export default function HomeScreen() {
             dispatch(setAppData({ driverTripEndedSeq: Date.now() }));
             setTripSummary(snapshot);
           }}
-        />
-      </Portal>
-      <Portal>
-        <PayChangeSheet
-          bottomSheetRef={payChangeSheetRef}
-          ride={ride?.ride_id ? ride : { ride_id: tripSummary?.rideId }}
         />
       </Portal>
       <Portal>
@@ -726,11 +666,6 @@ export default function HomeScreen() {
           onClose={() => setTripSummary(null)}
           action={isInAppPayment ? () => setTripSummary(null) : confirmCashPayment}
           onReview={() => setShowRateRider(true)}
-          onPayChange={
-            isInAppPayment
-              ? undefined
-              : () => payChangeSheetRef.current?.open()
-          }
         />
       </Portal>
       <Portal>
@@ -751,6 +686,18 @@ export default function HomeScreen() {
             style={tw`w-full h-full`}
             mapType="standard"
             onMapReady={onMapReady}
+            onLayout={({ nativeEvent: { layout } }) =>
+              setMapSize({ width: Math.round(layout.width), height: Math.round(layout.height) })
+            }
+            // Android crashes when the padding changes after layout but before Google's map exists.
+            mapPadding={
+              mapReady
+                ? { top: hasRoute ? coveredTop : 0, right: 0, bottom: coveredBottom, left: 0 }
+                : undefined
+            }
+            onPanDrag={() => {
+              if (following) setFollowing(false);
+            }}
             showsUserLocation={false}
             showsMyLocationButton={false}
             showsCompass={false}
@@ -766,7 +713,6 @@ export default function HomeScreen() {
             zoomEnabled={true}
             minZoomLevel={10}
             maxZoomLevel={20}
-            followsUserLocation={hasValidLocation && maps.origin.latitude === 0}
             {...Platform.select({
               android: {
                 ...(mapReady && { customMapStyle: BOLT_MAP_STYLE }),
@@ -836,7 +782,7 @@ export default function HomeScreen() {
           )}
           
           {/* Pickup and destination markers when on a ride */}
-          {hasRoute && maps.origin.latitude !== 0 && (
+          {hasRoute && !tripStarted && maps.origin.latitude !== 0 && (
             <Marker
               coordinate={maps.origin}
               pinColor="#3C8F7C"
@@ -875,6 +821,35 @@ export default function HomeScreen() {
           )}
           </MapView>
         </View>
+        {hasValidLocation && !following ? (
+          <TouchableOpacity
+            onPress={() => {
+              setFollowing(true);
+              centreOnDriver();
+            }}
+            accessibilityRole="button"
+            accessibilityLabel="Centre map on my location"
+            activeOpacity={0.7}
+            style={{
+              position: "absolute",
+              right: 16,
+              bottom: 24,
+              width: 48,
+              height: 48,
+              borderRadius: 24,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: "#FFFFFF",
+              shadowColor: "#000",
+              shadowOffset: { width: 0, height: 2 },
+              shadowOpacity: 0.15,
+              shadowRadius: 8,
+              elevation: 8,
+            }}
+          >
+            <MaterialCommunityIcons name="crosshairs-gps" size={22} color="#424242" />
+          </TouchableOpacity>
+        ) : null}
         {routeLoading && hasRoute && (
           <View
             style={{
@@ -985,7 +960,7 @@ export default function HomeScreen() {
               newRideSheetRef?.current?.open();
             }}
             style={tw.style(
-              `flex-row gap-x-4 justify-center items-center mx-6 my-4 px-5 py-3 bg-transparent border border-base-green rounded-[20px]`
+              `flex-row gap-x-4 justify-center items-center mx-6 my-4 px-5 py-3 bg-white border border-base-green rounded-[20px]`
             )}
           >
             <Image
@@ -994,13 +969,11 @@ export default function HomeScreen() {
               style={tw`w-[28px] h-[28px]`}
             />
             <Text
-              style={tw.style(`text-base text-black`, {
+              style={tw.style(`text-base text-black shrink`, {
                 fontFamily: "RobotoBold",
               })}
             >
-              {Object.keys(ride).length > 0
-                ? "Active ride"
-                : " Demand is very high"}
+              {hasActiveRide ? "Active ride" : demandText}
             </Text>
           </TouchableOpacity>
         </View>

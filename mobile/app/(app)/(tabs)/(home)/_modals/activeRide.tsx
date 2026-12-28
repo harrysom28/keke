@@ -42,6 +42,8 @@ interface Props {
   chatOpenSignal?: number;
   /** Driver asked to end the trip here / ended it away from the pin: home shows the rider prompt. */
   onDropoffPrompt?: (kind: string, payload: Record<string, unknown> | null | undefined) => void;
+  /** Reports how much of the screen the open sheet covers (0 when closed), so the map can frame above it. */
+  onHeightChange?: (height: number) => void;
 }
 
 const ActiveRideSheet = ({
@@ -55,10 +57,14 @@ const ActiveRideSheet = ({
   onTripCompleted,
   chatOpenSignal = 0,
   onDropoffPrompt,
+  onHeightChange,
 }: Props) => {
   const dispatch = useDispatch();
   const { pusherReady } = useContext(AppContext);
-  const { sheetHeight, maxBodyHeight, onBodyLayout } = useDevvieSheetHeight();
+  const { sheetHeight, maxBodyHeight, onBodyLayout } = useDevvieSheetHeight(
+    // On the road the map is the point: leave it a third of the screen or more.
+    currentView?.screen === "WAITING" ? 0.62 : undefined
+  );
   const [modal, setModal] = useState<boolean>(false);
   const [chatModal, setChatModal] = useState<boolean>(false);
   const [summaryRide, setSummaryRide] = useState<Record<string, unknown> | null>(null);
@@ -1037,6 +1043,11 @@ const ActiveRideSheet = ({
     getActiveRide,
     riderMatchedOrBeyond,
   ]);
+
+  useEffect(() => {
+    onHeightChange?.(sheetVisible ? sheetHeight : 0);
+  }, [onHeightChange, sheetVisible, sheetHeight]);
+  useEffect(() => () => onHeightChange?.(0), [onHeightChange]);
 
   // Cleanup polling on unmount
   useEffect(() => {

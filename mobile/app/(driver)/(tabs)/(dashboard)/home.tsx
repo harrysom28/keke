@@ -13,10 +13,11 @@ import {
   TouchableOpacity,
   Vibration,
   View,
+  ScrollView,
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { AntDesign, MaterialCommunityIcons } from "@expo/vector-icons";
-import { AppDetailsState, setAppData, setSubscriptionUtils } from "@/store/AppSlice";
+import { AppDetailsState, setAppData } from "@/store/AppSlice";
 import {
   CLOSEST_BOOKING_ASSIGNED,
   DRIVER_ACTIVE_RIDE,
@@ -41,8 +42,9 @@ import { DriverBookingSheet } from "@/components/driver/bookingSheet";
 import { DriverReachabilityChip } from "@/components/driver/DriverReachabilityChip";
 import EmergencyModal from "@/app/(app)/(tabs)/(home)/_modals/emergencyModal";
 import { Portal } from "@gorhom/portal";
-import axios from "axios";
 import apiClient from "@/utils/apiClient";
+import { isTemporaryFailure } from "@/utils/connectivity";
+import { useOnResume } from "@/hooks/useConnectivity";
 import {
   getActiveRideId,
   getRideStatusLower,
@@ -123,7 +125,7 @@ const Home = () => {
   useEffect(() => {
     markInitialDriverRouteHandled();
   }, []);
-  const { subscription, unread_count, driverTimeOnlineFromPusher, driverTripEndedSeq, driverPendingRideOffer } =
+  const { unread_count, driverTimeOnlineFromPusher, driverTripEndedSeq, driverPendingRideOffer } =
     useSelector(AppDetailsState);
   const [activeRide, setActiveRide] = useState<Partial<TDriverActiveRide>>({});
   const [booking, setBooking] = useState<Partial<TBooking>>({});
@@ -136,7 +138,7 @@ const Home = () => {
   const [onlineGateMessage, setOnlineGateMessage] = useState("");
   const { user } = useSelector(AuthState);
   const dispatch = useDispatch();
-  const notificationEventMountGuardRef = useRef(false);
+  const handledNotificationRef = useRef(notificationEvent);
   const lastTripEndedSeqRef = useRef(0);
 
   /** Session flag from backend; can stay true while on a job. */
@@ -479,7 +481,7 @@ const Home = () => {
   }, [isFocused, fetchDriverDashboard]);
 
   const getClosestBooking = () => {
-    axios
+    apiClient
       .get(CLOSEST_BOOKING_ASSIGNED, apiConfig)
       .then(({ data }) => {
         const payload = data?.data;
@@ -526,7 +528,7 @@ const Home = () => {
   }, [isFocused, changed]);
 
   const getActiveRide = useCallback(() => {
-    axios
+    apiClient
       .get(DRIVER_ACTIVE_RIDE, apiConfig)
       .then(({ data }) => {
         const ridePayload = data?.data?.ride ?? data?.data ?? {};
@@ -572,12 +574,8 @@ const Home = () => {
         console.log('Active ride error:', err?.response?.data);
         const status = err?.response?.status || err?.status;
         
-        // Silently handle 401 errors - token refresh should happen automatically via API client
-        if (status === 401) {
-          console.log('Authentication error (401) - token refresh should handle this');
-          setActiveRide({});
-          return;
-        }
+        // No signal, a busy server or an expiring token does not end a trip: keep showing it.
+        if (isTemporaryFailure(err)) return;
         
         // Silently handle 404 errors (no active ride, driver profile not found, etc.)
         if (status === 404) {
@@ -586,11 +584,6 @@ const Home = () => {
           return;
         }
 
-        if (isRateLimitError(err)) {
-          setActiveRide({});
-          return;
-        }
-        
         const errorMessage = getErrorMessage(err);
         safeShowMessage({
           type: "danger",
@@ -630,7 +623,7 @@ const Home = () => {
     }
 
     loading(true);
-    axios
+    apiClient
       .post(DRIVER_CANCEL_BOOKING, { booking_id: id, rideId: id }, apiConfig)
       .then(() => {
         safeShowMessage({
@@ -714,7 +707,7 @@ const Home = () => {
     }
     bookingSheetRef?.current?.open();
     setVLoading(true);
-    axios
+    apiClient
       .get(DRIVER_BOOKING_ID + id + "/booking", apiConfig)
       .then(({ data }) => {
         const bookingData = data?.data || {};
@@ -818,22 +811,10 @@ const Home = () => {
       .finally(() => setVLoading(false));
   };
 
-  usePusherChannel({
-    channel: `private-passenger_cancelled`,
-    visible: !subscription.passenger_cancelled,
-    onSubscriptionSucceeded: () => {
-      dispatch(setSubscriptionUtils({ passenger_cancelled: true }));
-    },
-    onEvent: (event) => {
-      console.log(`Event received: ${event}`);
-      safeShowMessage({
-        type: "danger",
-        message: "Passenger has cancelled the ride",
-      });
-      dispatch(setAppData({ driverTripEndedSeq: Date.now() }));
-      getActiveRide();
-      getClosestBooking();
-    },
+  useOnResume(() => {
+    if (!isFocused) return;
+    getActiveRide();
+    getClosestBooking();
   });
 
   // TASK 4: Driver foreground alerts - show toast + vibration for critical notifications
@@ -845,10 +826,9 @@ const Home = () => {
     "chat_message",
   ];
   useEffect(() => {
-    if (!notificationEventMountGuardRef.current) {
-      notificationEventMountGuardRef.current = true;
-      return;
-    }
+    // Once per notification: handling one can change this effect's own callbacks and run it again.
+    if (handledNotificationRef.current === notificationEvent) return;
+    handledNotificationRef.current = notificationEvent;
     if (!notificationEvent?.body) return;
     const subType = notificationEvent?.data?.subType ?? notificationEvent?.data?.sub_type ?? "";
     if (subType === "ride_requested") {
@@ -962,7 +942,7 @@ const Home = () => {
             </TouchableOpacity>
           </View>
         </View>
-        <View style={tw`px-4 pt-2`}>
+        <View style={tw`px-4 py-2`}>
           <DriverReachabilityChip />
         </View>
         <View
@@ -1045,7 +1025,12 @@ const Home = () => {
           </View>
         )}
 
-        <View style={tw`mt-6 px-4`}>
+        {/* Scrolls above the buttons, which would otherwise cover the next booking on small phones. */}
+        <ScrollView
+          style={{ flex: 1 }}
+          contentContainerStyle={tw`pt-6 px-4 pb-4`}
+          showsVerticalScrollIndicator={false}
+        >
           <Text
             style={tw.style(`text-[16px] text-black`, {
               fontFamily: "RobotoBold",
@@ -1097,7 +1082,7 @@ const Home = () => {
               `flex-col gap-y-3 bg-white p-4 mt-4 rounded-[10px]`,
               {
                 elevation: 4,
-                display: Object.keys(activeRide).length > 0 ? "flex" : "none",
+                display: activeRide?.arrival_distance || activeRide?.arrival_time ? "flex" : "none",
               }
             )}
           >
@@ -1299,13 +1284,9 @@ const Home = () => {
               </View>
             </TouchableOpacity>
           )}
-        </View>
+        </ScrollView>
 
-        <View
-          style={tw.style(
-            `flex-col gap-y-2 absolute bottom-6 px-6 right-0 left-0 `
-          )}
-        >
+        <View style={tw`flex-col gap-y-2 px-6 pt-2 pb-6`}>
           {Object.keys(activeRide).length > 0 ? (
             <TouchableOpacity
               onPress={() => router.push("/(driver)/(tabs)/(dashboard)/home-map")}

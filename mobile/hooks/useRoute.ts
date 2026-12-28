@@ -131,9 +131,11 @@ export function useRoute(
 
 const DEVIATION_THRESHOLD_METERS = 80;
 const DRIVER_REROUTE_DEBOUNCE_MS = 1500;
+const ROUTE_RETRY_MS = 10000;
 
 /**
- * useDriverRoute: for driver app. Reroutes when driver position deviates >80m from current route.
+ * useDriverRoute: for driver app. Reroutes when driver position deviates >80m from current route,
+ * and when the destination changes (pickup, then drop-off).
  */
 export function useDriverRoute(
   driverLocation: { latitude: number; longitude: number } | undefined,
@@ -141,16 +143,22 @@ export function useDriverRoute(
   options: UseRouteOptions = {}
 ): UseRouteResult {
   const { enabled = true } = options;
-  const [result, setResult] = useState<RouteResult | null>(null);
+  const [fetched, setFetched] = useState<{ destKey: string; route: RouteResult | null } | null>(null);
+  /** Bumped to try again after a failed fetch (e.g. no connection). */
+  const [retry, setRetry] = useState(0);
   const [loading, setLoading] = useState(false);
   const lastOriginRef = useRef<string>('');
   const mountedRef = useRef(true);
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const retryRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const destKey = useMemo(() => {
     if (!destination) return '';
     return `${destination.latitude.toFixed(5)},${destination.longitude.toFixed(5)}`;
   }, [destination?.latitude, destination?.longitude]);
+
+  /** Never the line to the previous stop. */
+  const result = fetched?.destKey === destKey ? fetched.route : null;
 
   const shouldFetch =
     enabled &&
@@ -163,6 +171,7 @@ export function useDriverRoute(
     return () => {
       mountedRef.current = false;
       if (debounceRef.current) clearTimeout(debounceRef.current);
+      if (retryRef.current) clearTimeout(retryRef.current);
     };
   }, []);
 
@@ -178,14 +187,19 @@ export function useDriverRoute(
       lastOriginRef.current = key;
       setLoading(true);
       fetchRoute(origin, dest)
+        .catch(() => null)
         .then((data) => {
-          if (mountedRef.current) setResult(data);
-        })
-        .catch(() => {
-          if (mountedRef.current) setResult(null);
-        })
-        .finally(() => {
-          if (mountedRef.current) setLoading(false);
+          // A newer request (other stop, or a reroute) has taken over.
+          if (!mountedRef.current || lastOriginRef.current !== key) return;
+          setLoading(false);
+          if (data?.routeCoords.length) {
+            setFetched({ destKey, route: data });
+            return;
+          }
+          // Keep any line already drawn for this stop, and try again shortly.
+          lastOriginRef.current = '';
+          if (retryRef.current) clearTimeout(retryRef.current);
+          retryRef.current = setTimeout(() => setRetry((n) => n + 1), ROUTE_RETRY_MS);
         });
     },
     [destKey]
@@ -194,7 +208,7 @@ export function useDriverRoute(
   useEffect(() => {
     if (!shouldFetch || !driverLocation || !destination) {
       setLoading(false);
-      setResult(null);
+      setFetched(null);
       lastOriginRef.current = '';
       return;
     }
@@ -230,6 +244,7 @@ export function useDriverRoute(
     destination?.longitude,
     result?.routeCoords,
     doFetch,
+    retry,
   ]);
 
   return useMemo((): UseRouteResult => {

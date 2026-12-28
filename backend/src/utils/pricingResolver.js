@@ -5,10 +5,21 @@
 const LEGACY_BASE_THRESHOLD = 50;
 const LEGACY_PER_KM_THRESHOLD = 10;
 
+/** Last resort when neither admin nor MINIMUM_FARE sets one. */
+const DEFAULT_MINIMUM_FARE = 800;
+
+/** Number() turns null and '' into 0, which would read "not set" as "free". */
+const isUnset = (value) => value == null || value === '';
+
 function toPositiveNumber(value, fallback) {
   const n = Number(value);
-  if (Number.isFinite(n) && n >= 0) return n;
+  if (!isUnset(value) && Number.isFinite(n) && n >= 0) return n;
   return fallback;
+}
+
+/** The first minimum fare that is really set. A blank admin field is saved as 0, so 0 counts as not set. */
+function firstMinimumFare(...values) {
+  return values.map(Number).find((n) => Number.isFinite(n) && n > 0) ?? DEFAULT_MINIMUM_FARE;
 }
 
 /**
@@ -25,10 +36,7 @@ export function getGlobalPricingDefaults(adminPricing) {
       p.perKmRate,
       parseFloat(process.env.PER_KM_RATE || '150')
     ),
-    minimumFare: toPositiveNumber(
-      p.minimumFare,
-      parseFloat(process.env.MINIMUM_FARE || '800')
-    ),
+    minimumFare: firstMinimumFare(p.minimumFare, process.env.MINIMUM_FARE),
     currency: typeof p.currency === 'string' && p.currency.trim() ? p.currency.trim() : 'NGN',
   };
 }
@@ -38,7 +46,7 @@ export function getGlobalPricingDefaults(adminPricing) {
  */
 function pickVehicleRate(vehicleValue, globalValue, legacyThreshold = null) {
   const v = Number(vehicleValue);
-  if (!Number.isFinite(v) || v < 0) {
+  if (isUnset(vehicleValue) || !Number.isFinite(v) || v < 0) {
     return globalValue;
   }
   if (legacyThreshold != null && v > 0 && v < legacyThreshold) {
@@ -75,10 +83,9 @@ export function resolveVehicleFarePricing(vehicleType, adminPricing) {
     global.perKmRate,
     LEGACY_PER_KM_THRESHOLD
   );
-  const minimumFare = pickVehicleRate(
-    vehicleType.minimumFare,
-    global.minimumFare,
-    LEGACY_BASE_THRESHOLD
+  const minimumFare = firstMinimumFare(
+    pickVehicleRate(vehicleType.minimumFare, global.minimumFare, LEGACY_BASE_THRESHOLD),
+    global.minimumFare
   );
 
   const baseIsLegacy =

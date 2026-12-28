@@ -10,6 +10,8 @@ import {
   isLocationDisclosurePending,
   shouldAutoShowLocationDisclosure,
 } from "@/utils/locationDisclosure";
+import { watchPosition } from "@/utils/watchPosition";
+import { shouldLookUpAddress, shouldUseFix } from "@/utils/gpsFix";
 
 // In dev/simulator, iOS/Android often report a fixed US location. Override to Abakaliki so the map shows your intended test region.
 const SIMULATOR_DEFAULT_COORDS = [
@@ -77,7 +79,7 @@ let sharedSnapshot: SharedSnapshot = {
   loading: false,
 };
 
-let sharedBestAccuracy = Infinity;
+let sharedLastGeocoded: Location.LocationObjectCoords | null = null;
 let sharedWatchSubscription: Location.LocationSubscription | null = null;
 let sharedStartPromise: Promise<void> | null = null;
 let sharedConsumers = 0;
@@ -97,7 +99,6 @@ function resetSharedLocationWatch() {
     sharedWatchSubscription.remove();
     sharedWatchSubscription = null;
   }
-  sharedBestAccuracy = Infinity;
   sharedStartPromise = null;
 }
 
@@ -107,6 +108,8 @@ export function stopCurrentLocationWatch(): void {
 }
 
 async function reverseGeocodeAndPublish(coords: Location.LocationObjectCoords) {
+  if (!shouldLookUpAddress(sharedLastGeocoded, coords)) return;
+  sharedLastGeocoded = coords;
   try {
     const [address] = await Location.reverseGeocodeAsync({
       latitude: coords.latitude,
@@ -116,6 +119,7 @@ async function reverseGeocodeAndPublish(coords: Location.LocationObjectCoords) {
       publishSharedSnapshot({ address });
     }
   } catch (geocodeError) {
+    sharedLastGeocoded = null;
     console.warn("⚠️ Geocoding failed:", geocodeError);
   }
 }
@@ -195,7 +199,6 @@ async function ensureSharedLocationStarted(
       const lastKnownLocation = await Location.getLastKnownPositionAsync();
       if (lastKnownLocation) {
         const coordsToUse = applyDevLocationOverride(lastKnownLocation.coords);
-        sharedBestAccuracy = lastKnownLocation.coords.accuracy || Infinity;
         publishSharedSnapshot({ location: coordsToUse });
         void reverseGeocodeAndPublish(coordsToUse);
       }
@@ -228,7 +231,6 @@ async function ensureSharedLocationStarted(
         if (!hasPublishedGpsLocation || improvedAccuracy) {
           const coordsToUse = applyDevLocationOverride(currentLocation.coords);
           hasPublishedGpsLocation = true;
-          sharedBestAccuracy = accuracy;
           publishSharedSnapshot({ location: coordsToUse });
           void reverseGeocodeAndPublish(coordsToUse);
         }
@@ -257,26 +259,16 @@ async function ensureSharedLocationStarted(
       console.warn("⚠️ Could not get immediate location, will use watch");
     }
 
-    sharedWatchSubscription = await Location.watchPositionAsync(
+    sharedWatchSubscription = await watchPosition(
       {
         accuracy: Location.Accuracy.BestForNavigation,
         timeInterval: 10000,
         distanceInterval: 10,
       },
       async (locationResult) => {
-        const accuracy = locationResult.coords.accuracy || Infinity;
-        const shouldUpdate =
-          accuracy < 100 &&
-          (
-            sharedBestAccuracy === Infinity ||
-            accuracy < sharedBestAccuracy ||
-            (sharedBestAccuracy > 50 && accuracy < sharedBestAccuracy * 0.8)
-          );
-
-        if (!shouldUpdate) return;
-
-        sharedBestAccuracy = accuracy;
         const coordsToUse = applyDevLocationOverride(locationResult.coords);
+        if (!shouldUseFix(sharedSnapshot.location, coordsToUse)) return;
+
         publishSharedSnapshot({ location: coordsToUse, locationBlocked: false });
         await reverseGeocodeAndPublish(coordsToUse);
       }
@@ -346,7 +338,6 @@ function stopSharedLocationIfUnused() {
   if (sharedConsumers <= 0 && sharedWatchSubscription) {
     sharedWatchSubscription.remove();
     sharedWatchSubscription = null;
-    sharedBestAccuracy = Infinity;
     console.log("📍 Location watch stopped");
   }
 }

@@ -14,12 +14,12 @@ export function TripDetailsCard({ fromLabel, toLabel }: Props) {
   return (
     <View style={styles.card}>
       <View style={styles.tripRow}>
-        <Entypo name="location-pin" size={16} color={PIN_RED} />
+        <Entypo name="location-pin" size={16} color={BRAND_GREEN} />
         <Text style={styles.place} numberOfLines={1} ellipsizeMode="tail">
           {fromLabel}
         </Text>
         <Ionicons name="arrow-forward" size={14} color="#9CA3AF" />
-        <Entypo name="location-pin" size={16} color={BRAND_GREEN} />
+        <Entypo name="location-pin" size={16} color={PIN_RED} />
         <Text style={styles.place} numberOfLines={1} ellipsizeMode="tail">
           {toLabel}
         </Text>

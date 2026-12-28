@@ -749,7 +749,6 @@ export const sendPushNotification = async (deviceToken, title, body, data = {}, 
 const PUSH_CONCURRENCY = 10;
 
 // TASK 6: Retry delays for failed push (network/server errors). Simple in-memory retry.
-// Keep retries minimal to avoid blocking request paths that fire-and-forget push (e.g. chat).
 const RETRY_DELAYS_MS = [10 * 1000]; // 10s (max 1 retry)
 
 /**
@@ -770,8 +769,14 @@ const sendPushWithRetry = async (deviceToken, title, body, data, userId, attempt
   }
   const delay = RETRY_DELAYS_MS[attempt];
   logger.info(`Push failed, retrying in ${delay / 1000}s (attempt ${attempt + 1}/${RETRY_DELAYS_MS.length}): ${title}`);
-  await new Promise((r) => setTimeout(r, delay));
-  return sendPushWithRetry(deviceToken, title, body, data, userId, attempt + 1);
+  // In the background: callers await this inside requests such as "complete trip", and a push that
+  // failed must not keep the driver waiting for the retry.
+  setTimeout(() => {
+    sendPushWithRetry(deviceToken, title, body, data, userId, attempt + 1).catch((error) =>
+      logger.error(`Push retry failed: ${error.message}`)
+    );
+  }, delay).unref?.();
+  return result;
 };
 
 /**

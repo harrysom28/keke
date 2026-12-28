@@ -1,10 +1,11 @@
 import Ride from '../models/Ride.js';
+import RideOffer from '../models/RideOffer.js';
 import logger from '../utils/logger.js';
 import rideMatchingService from './rideMatchingService.js';
 import notificationService from './notificationService.js';
 import { dispatchRide, notifyNoDriverFound } from './driverNotificationService.js';
 import { runExclusive } from './jobLease.js';
-import { SCHEDULED_DISPATCH_LEAD_MS } from '../utils/scheduledRide.js';
+import { SCHEDULED_DISPATCH_LEAD_MS, PICKUP_REMINDER_LEAD_MS } from '../utils/scheduledRide.js';
 
 /**
  * Service to handle scheduled rides
@@ -42,6 +43,46 @@ class ScheduledRideService {
   }
 
   /**
+   * Remind drivers of bookings they accepted earlier. Without this only the app's own screens show them.
+   */
+  async remindDrivers(now = new Date()) {
+    const due = await Ride.find({
+      isScheduled: true,
+      status: 'accepted',
+      driver: { $ne: null },
+      scheduledAt: { $gt: now, $lte: new Date(now.getTime() + PICKUP_REMINDER_LEAD_MS) },
+      // Accepted at short notice: the driver has just seen it.
+      acceptedAt: { $lte: new Date(now.getTime() - 5 * 60_000) },
+    })
+      .select('driver scheduledAt pickupLocation pickupReminderFor')
+      .populate('driver', 'user')
+      .lean();
+
+    for (const ride of due) {
+      if (!ride.driver?.user || String(ride.pickupReminderFor) === String(ride.driver._id)) continue;
+      // Claimed before sending, so a second server or a slow tick cannot send it twice.
+      const claimed = await Ride.updateOne(
+        { _id: ride._id, status: 'accepted', driver: ride.driver._id, pickupReminderFor: { $ne: ride.driver._id } },
+        { $set: { pickupReminderFor: ride.driver._id } }
+      );
+      if (!claimed.modifiedCount) continue;
+
+      const minutes = Math.max(1, Math.round((new Date(ride.scheduledAt) - now) / 60_000));
+      const place = ride.pickupLocation?.name || ride.pickupLocation?.address || 'the pickup point';
+      await notificationService.sendToUser(ride.driver.user, 'driver', {
+        title: 'Upcoming booking',
+        message: `Pickup in ${minutes} min at ${place}. Please head there in time.`,
+        type: 'alert',
+        priority: 'high',
+        screen: 'home',
+        ride_id: ride._id,
+        event_key: 'pickup_reminder',
+        data: { subType: 'pickup_reminder', rideId: String(ride._id) },
+      });
+    }
+  }
+
+  /**
    * Process scheduled rides that are ready to be assigned
    */
   async processScheduledRides() {
@@ -52,6 +93,8 @@ class ScheduledRideService {
     this.isRunning = true;
     try {
       const now = new Date();
+      await this.remindDrivers(now).catch((err) => logger.error(`Pickup reminders failed: ${err.message}`));
+
       const fiveMinutesFromNow = new Date(now.getTime() + SCHEDULED_DISPATCH_LEAD_MS);
 
       // Find scheduled rides that are within 5 minutes of their scheduled time
@@ -143,7 +186,10 @@ class ScheduledRideService {
                 }
               })();
             });
-          } else {
+          } else if (
+            // Someone still has the offer on screen: give them until it expires.
+            !(await RideOffer.exists({ ride_id: ride._id, status: 'pending', expires_at: { $gt: new Date() } }))
+          ) {
             // Only if it is still waiting: a driver may have accepted while we were searching.
             const closed = await Ride.findOneAndUpdate(
               { _id: ride._id, driver: null, status: { $in: ['requested', 'searching', 'scheduled'] } },

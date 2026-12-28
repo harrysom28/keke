@@ -30,6 +30,10 @@ export const FareBreakdownModal = ({ visible, onClose, fare, distance, duration 
     fare.preSurgeFare != null && fare.surgeMultiplier && fare.surgeMultiplier > 1
       ? Math.max(0, Math.round(rideBeforePromo - fare.preSurgeFare))
       : 0;
+  // Short trips are raised to the minimum fare; without this line the rows would not add up.
+  const metered = (fare.baseFare ?? 0) + (fare.distanceFare ?? 0) + (fare.timeFare ?? 0);
+  const minimumFareTopUp =
+    fare.baseFare !== undefined ? Math.max(0, Math.round(rideBeforePromo - surgeExtra - metered)) : 0;
 
   const currency = (() => {
     const normalized = String(fare.currency || 'NGN').toUpperCase();
@@ -83,6 +87,13 @@ export const FareBreakdownModal = ({ visible, onClose, fare, distance, duration 
                   Time ({String(duration?.text || '0 min')})
                 </Text>
                 <Text style={styles.value}>{formatPrice(fare.timeFare)}</Text>
+              </View>
+            )}
+
+            {minimumFareTopUp > 1 && (
+              <View style={styles.row}>
+                <Text style={styles.label}>Minimum fare top-up</Text>
+                <Text style={styles.value}>{formatPrice(minimumFareTopUp)}</Text>
               </View>
             )}
 

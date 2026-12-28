@@ -326,8 +326,12 @@ io.on('connection', (socket) => {
 
       const driver = await Driver.findOne({ user: driverUserId }).select('_id user').lean();
       if (!driver?._id) return;
-      const ride = await Ride.findOne({ driver: driver._id, status: 'in-progress' }).select('_id flag statusHistory');
-      if (!ride?._id) return;
+      const ride = await Ride.findOne({ driver: driver._id, status: 'in-progress' }).select('_id rider flag statusHistory');
+      if (!ride?._id) {
+        const { resumeTimedOutTrip } = await import('./services/staleTripService.js');
+        await resumeTimedOutTrip(driver._id);
+        return;
+      }
 
       const rideId = ride._id.toString();
       const timer = global.driverOfflineTimers.get(rideId);
@@ -343,6 +347,8 @@ io.on('connection', (socket) => {
           note: 'Driver reconnected during trip; offline flag cleared',
         });
         await ride.save();
+        const { getSocketService } = await import('./services/socketService.js');
+        getSocketService()?.io?.to(`user:${ride.rider}`).emit('trip:driver_online', { rideId });
         await logRideAudit({
           rideId: ride._id,
           action: 'driver_reconnected',

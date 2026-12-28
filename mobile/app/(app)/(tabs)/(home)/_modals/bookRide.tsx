@@ -57,6 +57,8 @@ interface Props {
   /** True while the schedule sheet is actually open — gates GPS + Redux writes. */
   sheetOpen?: boolean;
   onSheetClose?: () => void;
+  /** Reports how much of the screen the open sheet covers (0 when closed), so the map can frame above it. */
+  onHeightChange?: (height: number) => void;
 }
 
 const MIN_SCHEDULE_LEAD_MINUTES = 60;
@@ -141,6 +143,7 @@ const BookRideSheet = ({
   openVersion,
   sheetOpen = false,
   onSheetClose,
+  onHeightChange,
 }: Props) => {
   const { width: windowWidth, height: screenHeight } = useWindowDimensions();
   const insets = useCombinedSafeInsets();
@@ -187,7 +190,9 @@ const BookRideSheet = ({
       ...prev,
       payment_type: defaultUiPaymentKey(publicConfig.paymentMethods),
     }));
-  }, [openVersion, publicConfig.paymentMethods]);
+    // Only when the sheet opens. Settings arriving late must not undo the date and time picked.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [openVersion]);
 
   useEffect(() => {
     const defaultKey = defaultUiPaymentKey(publicConfig.paymentMethods);
@@ -209,12 +214,17 @@ const BookRideSheet = ({
     if (sheetOpen) scheduleCleanupDoneRef.current = false;
   }, [sheetOpen]);
   const searchPinned = locationSearchField != null;
-  const { height: scheduleSheetHeight, footerReserve } = useSheetHeight({
+  const { height: scheduleSheetHeight } = useSheetHeight({
     measuredContent: searchPinned ? null : measuredContent,
-    cap: 0.9,
+    cap: 0.84,
   });
+  // The sheet already leaves 24px under the button; only add what the gesture bar needs beyond that.
+  const footerPad = Math.max(insets.bottom - 16, 0);
   const { height: sheetHeight, paddingBottom: keyboardPad } =
     useKeyboardSheetLayout(scheduleSheetHeight, sheetOpen);
+  useEffect(() => {
+    onHeightChange?.(sheetOpen ? Math.round(scheduleSheetHeight) : 0);
+  }, [onHeightChange, sheetOpen, scheduleSheetHeight]);
   const resultsMaxHeight = searchPinned
     ? Math.max(160, heightAboveKeyboard(screenHeight, keyboardPad) - 160)
     : 280;
@@ -268,13 +278,13 @@ const BookRideSheet = ({
     }
     scheduleCleanupDoneRef.current = true;
     const nextSelection = getScheduleSelectionFromDate(getMinimumScheduledDateTime());
-    setState({
+    // The vehicle stays: it is only picked for the rider when the list first loads.
+    setState((prev) => ({
+      ...prev,
       pickup_location: "",
       dropoff_location: "",
       payment_type: "Wallet",
-      vehicle_type_id: "",
-      vehicle_type_name: "",
-    });
+    }));
     setSelectedDate(nextSelection.dayOffset);
     setSelectedTime(nextSelection.time);
     setFareEstimate(null);
@@ -321,16 +331,18 @@ const BookRideSheet = ({
       .catch((err) => {
         console.warn("Error fetching vehicle types:", err?.message ?? err?.response?.data);
         setVehicleTypes([]);
-        setVehicleTypesError(err?.message ?? "Could not load vehicle types");
+        setVehicleTypesError(getErrorMessage(err, "Could not load vehicle types"));
       })
       .finally(() => {
         setVehicleTypesLoading(false);
       });
   }, []);
 
+  // On start, and again on opening if that failed (for example the app was opened offline).
+  const needsVehicleTypes = vehicleTypes.length === 0;
   useEffect(() => {
-    fetchVehicleTypes();
-  }, [fetchVehicleTypes]);
+    if (needsVehicleTypes) fetchVehicleTypes();
+  }, [fetchVehicleTypes, needsVehicleTypes, openVersion]);
 
   // Set pickup location from user's current location - use backend resolver for a readable name
   useEffect(() => {
@@ -434,6 +446,12 @@ const BookRideSheet = ({
     useCallback(() => {
       if (!sheetOpen) return;
       const backAction = () => {
+        if (searchPinned) {
+          // Leave the address search, not the whole form.
+          Keyboard.dismiss();
+          setLocationSearchField(null);
+          return true;
+        }
         handleBack();
         return true;
       };
@@ -444,7 +462,7 @@ const BookRideSheet = ({
       );
 
       return () => backHandler.remove();
-    }, [handleBack, sheetOpen])
+    }, [handleBack, searchPinned, sheetOpen])
   );
 
   const handleUseCurrentLocation = async () => {
@@ -782,7 +800,7 @@ const BookRideSheet = ({
         type: "success",
         message: paymentRequired
           ? "Payment confirmed. Ride scheduled successfully"
-          : data?.message || "Ride scheduled successfully",
+          : "Ride scheduled successfully",
       });
       handleBack();
     } catch (error: any) {
@@ -864,8 +882,10 @@ const BookRideSheet = ({
             style={{ flex: 1, minHeight: 0 }}
             onContentSizeChange={(_, contentHeight) => {
               if (!contentHeight || contentHeight <= 0) return;
+              // The short search list is not the form's height.
+              if (searchPinned) return;
               // Header row + sheet vertical padding + button row, plus the footer reserve.
-              const next = Math.round(contentHeight + 48 + 32 + 54 + footerReserve);
+              const next = Math.round(contentHeight + 48 + 32 + 54 + footerPad);
               setMeasuredContent((prev) =>
                 prev != null && Math.abs(prev - next) <= 8 ? prev : next
               );
@@ -1029,7 +1049,10 @@ const BookRideSheet = ({
                         onPress={() => {
                           const d = new Date(selectedTime);
                           d.setHours(preset.h, preset.m, 0, 0);
-                          handleSelectedTimeChange(d, true);
+                          // "Morning" tapped in the evening means tomorrow morning.
+                          const tooSoon = ensureValidScheduleSelection(selectedDate, d).adjusted;
+                          if (tooSoon) setSelectedDate(selectedDate + 1);
+                          setSelectedTime(d);
                         }}
                         style={[
                           {
@@ -1134,6 +1157,7 @@ const BookRideSheet = ({
                       borderWidth: 0,
                       backgroundColor: "transparent",
                       paddingVertical: 0,
+                      minHeight: 20,
                       paddingHorizontal: 0,
                     }),
                   }}
@@ -1182,6 +1206,7 @@ const BookRideSheet = ({
                       borderWidth: 0,
                       backgroundColor: "transparent",
                       paddingVertical: 0,
+                      minHeight: 20,
                       paddingHorizontal: 0,
                     }),
                   }}
@@ -1348,7 +1373,7 @@ const BookRideSheet = ({
               {
                 flexShrink: 0,
                 paddingTop: 6,
-                paddingBottom: footerReserve,
+                paddingBottom: footerPad,
                 borderTopWidth: 1,
                 borderTopColor: '#F0F0F0',
               },

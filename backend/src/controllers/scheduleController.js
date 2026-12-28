@@ -11,6 +11,7 @@ import { processCancellation } from '../services/escrowWalletService.js';
 import UserWalletTransaction from '../models/UserWalletTransaction.js';
 import { cache } from '../config/redis.js';
 import { createRequestedRide } from './rideController.js';
+import { driverCostOf, riderTotalOf } from '../utils/riderTotal.js';
 
 /**
  * Get scheduled bookings - GET /api/schedule/list-bookings
@@ -263,6 +264,8 @@ export const getLatestScheduledBooking = asyncHandler(async (req, res) => {
         ? { path: 'rider', select: 'name phone profileImage rating' }
         : {
             path: 'driver',
+            // The rider sees who is coming, not the driver's papers and money.
+            select: '-licenseNumber -licenseExpiry -insurance -bankAccount -earnings -voidRequest -rejectionReason -referredByAgentId',
             populate: { path: 'user', select: 'name phone profileImage rating' },
           }
     )
@@ -277,9 +280,23 @@ export const getLatestScheduledBooking = asyncHandler(async (req, res) => {
     });
   }
 
+  const formatted = formatScheduledRideResponse(latestBooking, user.role === 'driver');
   res.json({
     status: 'success',
-    data: [latestBooking],
+    data: [
+      {
+        ...latestBooking.toJSON(),
+        // The names the apps read. Without them the booking card had no addresses or vehicle.
+        ride_id: formatted.ride_id,
+        scheduled_at: formatted.scheduled_at,
+        pickup: formatted.pickup,
+        dropoff: formatted.dropoff,
+        vehicle_type: formatted.vehicle_type,
+        payment_method: formatted.payment_method,
+        created_at: formatted.created_at,
+        rider_total: formatted.rider_total,
+      },
+    ],
   });
 });
 
@@ -546,10 +563,10 @@ export const cancelScheduledBooking = asyncHandler(async (req, res) => {
     global.automationTimers.delete(rideIdToCancel);
   }
 
-  // Assigned driver must return to the pool when the booking is cancelled (rider or driver).
+  // An assigned driver whose pickup was due returns to the pool (cancelled by rider or driver).
   if (ride.driver) {
-    const { restoreDriverAvailabilityAfterTrip } = await import('../services/driverAvailabilityService.js');
-    await restoreDriverAvailabilityAfterTrip(ride.driver._id ?? ride.driver);
+    const { releaseDriverFromBooking } = await import('../services/driverAvailabilityService.js');
+    await releaseDriverFromBooking(ride.driver._id ?? ride.driver, ride);
   }
 
   // Send real-time notification
@@ -599,6 +616,7 @@ const formatScheduledRideResponse = (ride, isDriverView = false) => {
       },
     },
     fare: ride.fare?.totalFare || 0,
+    rider_total: riderTotalOf(ride),
     distance: ride.distance?.value || 0,
     duration: ride.duration?.estimated || 0,
     payment_method: ride.paymentMethod,
@@ -606,6 +624,7 @@ const formatScheduledRideResponse = (ride, isDriverView = false) => {
   };
 
   if (isDriverView) {
+    baseResponse.cost = driverCostOf(ride);
     baseResponse.passenger = ride.rider ? {
       user_id: ride.rider._id.toString(),
       name: ride.rider.name,

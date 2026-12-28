@@ -33,6 +33,7 @@ import {
 } from "@/components/ride-in-transit/rideStates";
 import { isRiderMatchedOrBeyond } from "@/utils/activeRidePayload";
 import { RideStatusHeader } from "@/components/ride-in-transit/RideStatusHeader";
+import { ConnectionNotice } from "@/components/ride-in-transit/ConnectionNotice";
 import { TripDetailsCard } from "@/components/ride-in-transit/TripDetailsCard";
 import { UserInfoCard } from "@/components/ride-in-transit/UserInfoCard";
 import { ProgressBar } from "@/components/ride-in-transit/ProgressBar";
@@ -404,7 +405,7 @@ export const WaitingView = ({
     return str;
   };
 
-  const estWaitMin = useMemo(() => {
+  const tripMinutes = useMemo(() => {
     const raw = (data as any)?.duration;
     const n = raw == null || raw === "" ? 2 : Number(raw);
     const base = Number.isFinite(n) && n > 0 ? Math.ceil(n) : Math.ceil(2);
@@ -413,6 +414,7 @@ export const WaitingView = ({
 
   const searchFareDisplay = useMemo(() => {
     const costValue =
+      (data as any)?.rider_total ??
       (data as any)?.fare?.totalFare ??
       (data as any)?.fare?.total_fare ??
       data?.cost ??
@@ -475,12 +477,19 @@ export const WaitingView = ({
           {/* ── Accepted / In-Transit (modernized) ── */}
           {isAccepted ? (
             <>
-              <RideStatusHeader
-                state={liveRideState}
-                title={headerCopy.title}
-                subtitle={headerCopy.subtitle}
-                arrivingBy={arrivingBy}
-                reassurance={headerCopy.reassurance}
+              {/* The sheet's round close button sits over the top right corner */}
+              <View style={{ paddingRight: 36 }}>
+                <RideStatusHeader
+                  state={liveRideState}
+                  title={headerCopy.title}
+                  subtitle={headerCopy.subtitle}
+                  arrivingBy={arrivingBy}
+                  reassurance={headerCopy.reassurance}
+                />
+              </View>
+              <ConnectionNotice
+                signalAgeSeconds={(data as any)?.driver?.signal_age_seconds}
+                inTrip={hasRideStarted}
               />
 
               <TripDetailsCard fromLabel={tripContext.fromLabel} toLabel={tripContext.toLabel} />
@@ -505,8 +514,9 @@ export const WaitingView = ({
                       d?.user?.rating ??
                       null;
                     const trips = d?.rides_count ?? d?.total_rides ?? d?.driver_total_rides ?? null;
+                    // 0 means nobody has rated this driver yet, not a zero-star driver.
                     const ratingFixed =
-                      rating != null && !Number.isNaN(parseFloat(String(rating)))
+                      parseFloat(String(rating)) > 0
                         ? parseFloat(String(rating)).toFixed(1)
                         : null;
                     if (ratingFixed && trips != null) return `⭐ ${ratingFixed} (${trips} trips)`;
@@ -763,8 +773,8 @@ export const WaitingView = ({
               </View>
               <View style={styles.searchInfoStripDivider} />
               <View style={styles.searchInfoCol}>
-                <Text style={styles.searchInfoLabel}>EST. WAIT</Text>
-                <Text style={styles.searchInfoValue}>~{estWaitMin} min</Text>
+                <Text style={styles.searchInfoLabel}>TRIP TIME</Text>
+                <Text style={styles.searchInfoValue}>~{tripMinutes} min</Text>
               </View>
             </View>
           </View>
@@ -826,7 +836,7 @@ export const WaitingView = ({
                           return typeof driver.user.rating === "number"
                             ? driver.user.rating.toFixed(1)
                             : parseFloat(String(driver.user.rating)).toFixed(1);
-                        return "4.5";
+                        return "New";
                       })()}
                     </Text>
                     <Text style={styles.reviewCount}>
@@ -900,7 +910,7 @@ export const WaitingView = ({
                 <View style={tw`flex-1`}>
                   <Text style={styles.secureFareTitle}>Pay in cash</Text>
                   <Text style={styles.secureFareText}>
-                    Pay driver {formatCost(data?.cost)} in cash at end of trip.
+                    Pay driver {formatCost((data as any)?.rider_total ?? data?.cost)} in cash at end of trip.
                   </Text>
                 </View>
               </View>
@@ -912,7 +922,7 @@ export const WaitingView = ({
               <View style={tw`flex-1`}>
                 <Text style={styles.secureFareTitle}>Fare secured in wallet</Text>
                 <Text style={styles.secureFareText}>
-                  {formatCost(data?.cost)} is held in your wallet. Do not pay cash or
+                  {formatCost((data as any)?.rider_total ?? data?.cost)} is held in your wallet. Do not pay cash or
                   renegotiate with your driver.
                 </Text>
               </View>
@@ -945,7 +955,7 @@ export const WaitingView = ({
             <View style={styles.costRow}>
               <View>
                 <Text style={styles.costLabel}>Estimated Fare</Text>
-                <Text style={styles.costValue}>{formatCost(data?.cost)}</Text>
+                <Text style={styles.costValue}>{formatCost((data as any)?.rider_total ?? data?.cost)}</Text>
               </View>
               {(() => {
                 const vt = (data as any)?.vehicleType;
@@ -961,38 +971,6 @@ export const WaitingView = ({
                   </View>
                 ) : null;
               })()}
-            </View>
-          </View>
-        )}
-
-        {/* ── Progress bar (ride started) ── */}
-        {hasRideStarted && (
-          <View style={styles.progressContainer}>
-            <View style={styles.progressBar}>
-              <Svg width={"100%"} height={5} viewBox="0 0 310 5" fill="none">
-                <Line
-                  x1={2.12}
-                  y1={2.88}
-                  x2={307.88}
-                  y2={2.87997}
-                  stroke="url(#paint0_linear_538_5518)"
-                  strokeWidth={4.24}
-                  strokeLinecap="round"
-                />
-                <Defs>
-                  <LinearGradient
-                    id="paint0_linear_538_5518"
-                    x1={310}
-                    y1={5}
-                    x2={1.49999}
-                    y2={5}
-                    gradientUnits="userSpaceOnUse"
-                  >
-                    <Stop stopColor={BRAND_GREEN} />
-                    <Stop offset={1} stopOpacity={0.2} />
-                  </LinearGradient>
-                </Defs>
-              </Svg>
             </View>
           </View>
         )}
@@ -1124,9 +1102,12 @@ const styles = StyleSheet.create({
     width: "100%",
     backgroundColor: "#fff",
     alignSelf: "stretch",
+    // Both wrappers must shrink with the sheet so the list scrolls and the buttons stay visible.
+    flexShrink: 1,
   },
   sheetColumn: {
     width: "100%",
+    flexShrink: 1,
     flexDirection: "column",
   },
   scrollArea: {

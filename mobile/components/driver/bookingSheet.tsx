@@ -5,45 +5,42 @@ import {
   Pressable,
   ScrollView,
   Text,
+  useWindowDimensions,
   View,
 } from "react-native";
 import BottomSheet, { BottomSheetMethods } from "@devvie/bottom-sheet";
-import {
-  DRIVER_COMPLETE_RIDE,
-  DRIVER_START_RIDE,
-  START_BOOKED_RIDE,
-} from "@/constants";
-import React, { useContext, useState } from "react";
+import React, { useState } from "react";
+import { router } from "expo-router";
 import {
   formatBookingDate,
   formatBookingTime,
 } from "@/lib/formatBookingDateTime";
 
-import { AppContext } from "@/app/context";
 import { AuthState } from "@/store/AuthSlice";
 import { formatAddressForDisplay } from "@/utils/formatAddressForDisplay";
 import { formatPhoneForDisplay } from "@/utils/phoneFormat";
 import { Entypo } from "@expo/vector-icons";
 import { Portal } from "@gorhom/portal";
 import { TBooking } from "@/types";
-import axios from "axios";
 import { showMessage } from "react-native-flash-message";
-import { getErrorMessage } from "@/utils/errorHandler";
 import tw from "@/lib/tailwind";
 import { useSelector } from "react-redux";
 import { useCombinedSafeInsets, sheetFooterBottomPadding } from "@/hooks/useCombinedSafeInsets";
 
 type SheetBookingStage = "scheduled" | "searching" | "confirmed" | "ongoing" | "finished";
 
-function isBookingValid(booking_date: string, booking_time: string) {
-  const now = new Date();
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, "0");
-  const d = String(now.getDate()).padStart(2, "0");
-  const today = `${y}-${m}-${d}`;
-  const bookingDateTime = new Date(`${booking_date}T${booking_time}`);
-  return booking_date === today && now >= bookingDateTime;
+/** The server shows an accepted booking as the driver's live trip from 5 minutes before pickup. */
+const LIVE_TRIP_LEAD_MS = 5 * 60 * 1000;
+
+function isPickupNear(data: Partial<TBooking>) {
+  const at = new Date(
+    ((data as any)?.scheduled_at as string) || `${data?.booking_date}T${data?.booking_time}`
+  ).getTime();
+  return Number.isFinite(at) && Date.now() >= at - LIVE_TRIP_LEAD_MS;
 }
+
+/** Drag handle and top padding of the sheet, above its content. */
+const SHEET_CHROME_PX = 52;
 
 interface Props {
   bottomSheetRef: React.RefObject<BottomSheetMethods>;
@@ -55,7 +52,8 @@ interface Props {
     booking_id: string,
     loading: React.Dispatch<React.SetStateAction<boolean>>
   ) => void;
-  viewBooking: (booking_id: string) => void;
+  /** Kept for callers that pass it; the sheet no longer changes a ride itself. */
+  viewBooking?: (booking_id: string) => void;
   data: Partial<TBooking>;
   isloading: boolean;
   accepted?: boolean;
@@ -68,14 +66,11 @@ export const DriverBookingSheet = ({
   data,
   isloading,
   accepted = false,
-  viewBooking,
 }: Props) => {
   const insets = useCombinedSafeInsets();
-  const { apiConfig } = useContext(AppContext);
   const { user } = useSelector(AuthState);
   const [accept, setAccept] = useState(false);
   const [reject, setReject] = useState(false);
-  const [ride, setRide] = useState(false);
   const isDriver = user?.profile?.role === "driver";
 
   const rawStatus = String(data?.status ?? "").trim().toLowerCase().replace(/-/g, "_");
@@ -94,12 +89,12 @@ export const DriverBookingSheet = ({
   const hasAssignedDriver =
     accepted ||
     !!data?.driver_id ||
-    ["accepted", "in_progress", "in progress", "completed", "cancelled"].includes(rawStatus);
+    ["accepted", "driver_en_route", "arrived", "in_progress", "in progress", "completed", "cancelled"].includes(rawStatus);
 
   const bookingStage: SheetBookingStage =
     rawStatus === "in_progress" || rawStatus === "in progress"
       ? "ongoing"
-      : rawStatus === "accepted"
+      : ["accepted", "driver_en_route", "arrived"].includes(rawStatus)
         ? "confirmed"
         : rawStatus === "pending" || rawStatus === "requested"
           ? "searching"
@@ -119,6 +114,10 @@ export const DriverBookingSheet = ({
         return { label: "Pending", bg: "#FEF3C7", text: "#B45309" };
       case "accepted":
         return { label: "Accepted", bg: "#DBEAFE", text: "#1D4ED8" };
+      case "driver_en_route":
+        return { label: isDriver ? "Heading to pickup" : "Driver on the way", bg: "#DBEAFE", text: "#1D4ED8" };
+      case "arrived":
+        return { label: isDriver ? "At pickup" : "Driver has arrived", bg: "#D1FAE5", text: "#047857" };
       case "in_progress":
       case "in progress":
         return { label: "In progress", bg: "#DBEAFE", text: "#1D4ED8" };
@@ -154,7 +153,20 @@ export const DriverBookingSheet = ({
         };
       case "accepted":
         return {
-          hint: "A driver has been assigned to this booking",
+          hint: isDriver
+            ? "Head to the pickup in time. The trip opens 5 minutes before."
+            : "A driver has been assigned to this booking",
+          accent: "#2E7D52",
+          background: "#E8F5E9",
+        };
+      case "driver_en_route":
+      case "arrived":
+        return {
+          hint: isDriver
+            ? "Open the trip to continue"
+            : rawStatus === "arrived"
+              ? "Your driver is waiting at the pickup point"
+              : "Your driver is heading to the pickup point",
           accent: "#2E7D52",
           background: "#E8F5E9",
         };
@@ -221,58 +233,33 @@ export const DriverBookingSheet = ({
     );
   };
 
-  const BookingAction = (booking_id: string, action: "start" | "complete") => {
-    const URL =
-      isDriver
-        ? action === "start"
-          ? DRIVER_START_RIDE
-          : DRIVER_COMPLETE_RIDE
-        : START_BOOKED_RIDE;
-    const payload = isDriver ? { rideId: rideId || booking_id } : { booking_id };
-
-    setRide(true);
-    axios
-      .post(URL, payload, apiConfig)
-      .then(() => {
-        viewBooking(booking_id);
-      })
-      .catch((err) => {
-        console.log(err?.response?.data);
-        // Silently handle 404 errors (driver profile not found, booking not found, etc.)
-        if (err?.response?.status === 404) {
-          console.log('Resource not found (404) - silently handling');
-          return;
-        }
-        // Use centralized error handler to extract safe string message
-        const errorMessage = getErrorMessage(err, 'An error occurred. Please try again.');
-        showMessage({
-          type: "danger",
-          message: errorMessage,
-        });
-      })
-      .finally(() => setRide(false));
+  /** The live trip screen has the arrive, start and complete steps; starting from here would skip the pickup. */
+  const openTrip = () => {
+    bottomSheetRef.current?.close();
+    router.navigate("/(driver)/(tabs)/(dashboard)/home-map");
   };
 
   const showCancel =
     !!cancel && !isCancelled && !isCompleted && !isInProgressOrStarted;
   const showDriverAccept =
     !hasAssignedDriver && isDriver && !isCancelled && !isCompleted;
-  const showAssignedActions =
-    hasAssignedDriver &&
-    !isCancelled &&
-    !isCompleted &&
-    isBookingValid(
-      data?.booking_date as string,
-      data?.booking_time as string
-    );
+  const showOpenTrip =
+    isDriver && hasAssignedDriver && !isCancelled && !isCompleted && isPickupNear(data);
   const showActionFooter =
-    showCancel || showDriverAccept || showAssignedActions;
-  const scrollBottomPad = sheetFooterBottomPadding(insets.bottom) + 8;
+    showCancel || showDriverAccept || showOpenTrip;
+  const footerBottomPad = sheetFooterBottomPadding(insets.bottom) + 8;
+  const { height: screenHeight } = useWindowDimensions();
+  const sheetHeight = Math.round(screenHeight * 0.8);
+  const headerImage = isDriver && !hasAssignedDriver
+    ? (data?.image || data?.passenger_image) // Driver viewing passenger
+    : (hasAssignedDriver && data?.driver_image ? data?.driver_image : isDriver ? data?.image : undefined);
+  /** What the rider pays, service charge included, as quoted when they booked. */
+  const riderTotal = isDriver ? 0 : Number((data as any)?.rider_total) || 0;
 
   return (
     <Portal>
       <BottomSheet
-        height={"75%"}
+        height={sheetHeight}
         ref={bottomSheetRef}
         animationType="spring"
         backdropMaskColor="#19191933"
@@ -285,26 +272,23 @@ export const DriverBookingSheet = ({
         {isloading ? (
           <ActivityIndicator color={tw.color("base-green")} size={"large"} />
         ) : (
+          <View style={{ height: sheetHeight - SHEET_CHROME_PX }}>
           <ScrollView
+            style={{ flex: 1 }}
             showsVerticalScrollIndicator={false}
             bounces
             nestedScrollEnabled
             keyboardShouldPersistTaps="handled"
-            contentContainerStyle={{ paddingBottom: scrollBottomPad }}
+            contentContainerStyle={{ paddingBottom: showActionFooter ? 12 : footerBottomPad }}
           >
             <View
               style={tw`flex-row items-center justify-between px-4 py-2 bg-black rounded-t-[16px]`}
             >
-              <View style={tw`flex-row items-center gap-x-4`}>
-                <Image
-                  source={{
-                    uri: isDriver && !hasAssignedDriver 
-                      ? (data?.image || data?.passenger_image) // Driver viewing passenger
-                      : (hasAssignedDriver && data?.driver_image ? data?.driver_image : data?.image),
-                  }}
-                  style={tw`h-[48px] w-[48px] rounded-full`}
-                />
-                <View>
+              <View style={tw`flex-row items-center gap-x-4 flex-1 mr-3`}>
+                {headerImage ? (
+                  <Image source={{ uri: headerImage }} style={tw`h-[48px] w-[48px] rounded-full`} />
+                ) : null}
+                <View style={tw`flex-shrink min-h-[48px] justify-center`}>
                   <Text
                     style={tw.style(`text-[20px] text-white`, {
                       fontFamily: "RobotoMedium",
@@ -312,7 +296,11 @@ export const DriverBookingSheet = ({
                   >
                     {isDriver && !hasAssignedDriver
                       ? (data?.username || data?.name || data?.passenger_name || "Passenger") // Driver viewing passenger
-                      : (hasAssignedDriver && data?.driver_name ? data?.driver_name : data?.username)}
+                      : hasAssignedDriver && data?.driver_name
+                        ? data.driver_name
+                        : isDriver
+                          ? data?.username || "Passenger"
+                          : "Your booking"}
                   </Text>
                   {isDriver && !hasAssignedDriver && (
                     <Text
@@ -340,6 +328,7 @@ export const DriverBookingSheet = ({
                 })}
               >
                 ₦{(() => {
+                  if (riderTotal > 0) return riderTotal.toLocaleString();
                   // Handle cost as number, string, or fare object
                   if (typeof data?.cost === 'number') {
                     return data.cost.toLocaleString();
@@ -450,13 +439,13 @@ export const DriverBookingSheet = ({
 
             <View style={tw`flex-row gap-x-4 my-8`}>
               <View style={tw`flex-col items-center`}>
-                <Entypo name="location-pin" size={28} color="#F44336" />
+                <Entypo name="location-pin" size={28} color="#3C8F7C" />
                 <View
                   style={tw.style(
                     `h-[53px] border-l-2 border-dashed border-[#C8C7CC]`
                   )}
                 />
-                <Entypo name="location-pin" size={28} color="black" />
+                <Entypo name="location-pin" size={28} color="#F44336" />
               </View>
 
               <View style={tw`flex-col gap-y-3.5 basis-[100%]`}>
@@ -589,12 +578,13 @@ export const DriverBookingSheet = ({
                   Driver Details
                 </Text>
                 <View style={tw`flex-row items-center gap-x-3 mb-3`}>
-                  <Image
-                    source={{
-                      uri: data?.driver_image || data?.image,
-                    }}
-                    style={tw`h-[50px] w-[50px] rounded-full`}
-                  />
+                  {data?.driver_image || data?.image ? (
+                    <Image source={{ uri: data?.driver_image || data?.image }} style={tw`h-[50px] w-[50px] rounded-full`} />
+                  ) : (
+                    <View style={tw`h-[50px] w-[50px] rounded-full bg-[#E3F1EE] items-center justify-center`}>
+                      <Entypo name="user" size={24} color="#3C8F7C" />
+                    </View>
+                  )}
                   <View style={tw`flex-1`}>
                     <Text
                       style={tw.style(`text-base text-[#242E42]`, {
@@ -722,10 +712,15 @@ export const DriverBookingSheet = ({
               </Text>
             </View>
 
+          </ScrollView>
+            {/* Outside the scroll area, so the buttons are always on screen */}
             {showActionFooter ? (
               <View
                 collapsable={false}
-                style={tw`flex-col gap-y-3 mt-4 pt-3 border-t border-[#F0F0F0]`}
+                style={[
+                  tw`flex-col gap-y-3 pt-3 border-t border-[#F0F0F0]`,
+                  { paddingBottom: footerBottomPad },
+                ]}
               >
                 {showDriverAccept && (
                   <Pressable
@@ -751,86 +746,24 @@ export const DriverBookingSheet = ({
                   </Pressable>
                 )}
 
-                {showAssignedActions && (
-                  <>
-                    {isDriver && !isInProgressOrStarted && (
-                      <Pressable
-                        onPress={() =>
-                          BookingAction(data?.booking_id as string, "start")
-                        }
-                        disabled={ride}
-                        hitSlop={8}
-                        style={({ pressed }) => [
-                          tw`min-h-[48px] flex-row items-center justify-center gap-x-2 py-3.5 bg-base-green rounded-[8px]`,
-                          { opacity: pressed || ride ? 0.85 : 1 },
-                        ]}
-                      >
-                        {ride ? (
-                          <ActivityIndicator color="white" />
-                        ) : (
-                          <Text
-                            style={tw.style(`text-base text-white uppercase`, {
-                              fontFamily: "RobotoBold",
-                            })}
-                          >
-                            Start Ride
-                          </Text>
-                        )}
-                      </Pressable>
-                    )}
-
-                    {isDriver && isInProgressOrStarted && (
-                      <Pressable
-                        onPress={() =>
-                          BookingAction(data?.booking_id as string, "complete")
-                        }
-                        disabled={ride}
-                        hitSlop={8}
-                        style={({ pressed }) => [
-                          tw`min-h-[48px] flex-row items-center justify-center gap-x-2 py-3.5 bg-base-green rounded-[8px]`,
-                          { opacity: pressed || ride ? 0.85 : 1 },
-                        ]}
-                      >
-                        {ride ? (
-                          <ActivityIndicator color="white" />
-                        ) : (
-                          <Text
-                            style={tw.style(`text-base text-white uppercase`, {
-                              fontFamily: "RobotoBold",
-                            })}
-                          >
-                            Complete Ride
-                          </Text>
-                        )}
-                      </Pressable>
-                    )}
-
-                    {!isDriver && !isStartedFlag && (
-                      <Pressable
-                        onPress={() =>
-                          BookingAction(data?.booking_id as string, "start")
-                        }
-                        disabled={ride}
-                        hitSlop={8}
-                        style={({ pressed }) => [
-                          tw`min-h-[48px] flex-row items-center justify-center gap-x-2 py-3.5 bg-base-green rounded-[8px]`,
-                          { opacity: pressed || ride ? 0.85 : 1 },
-                        ]}
-                      >
-                        {ride ? (
-                          <ActivityIndicator color="white" />
-                        ) : (
-                          <Text
-                            style={tw.style(`text-base text-white uppercase`, {
-                              fontFamily: "RobotoBold",
-                            })}
-                          >
-                            Start Ride
-                          </Text>
-                        )}
-                      </Pressable>
-                    )}
-                  </>
+                {showOpenTrip && (
+                  <Pressable
+                    onPress={openTrip}
+                    hitSlop={8}
+                    accessibilityRole="button"
+                    style={({ pressed }) => [
+                      tw`min-h-[48px] flex-row items-center justify-center gap-x-2 py-3.5 bg-base-green rounded-[8px]`,
+                      { opacity: pressed ? 0.85 : 1 },
+                    ]}
+                  >
+                    <Text
+                      style={tw.style(`text-base text-white uppercase`, {
+                        fontFamily: "RobotoBold",
+                      })}
+                    >
+                      {isInProgressOrStarted || rawStatus === "arrived" ? "Return to trip" : "Go to pickup"}
+                    </Text>
+                  </Pressable>
                 )}
 
                 {showCancel && (
@@ -862,7 +795,7 @@ export const DriverBookingSheet = ({
                 )}
               </View>
             ) : null}
-          </ScrollView>
+          </View>
         )}
       </BottomSheet>
     </Portal>

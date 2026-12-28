@@ -149,6 +149,7 @@ const ListItem = memo(({ item, onSelect, isSelected, isLast }: LProps) => {
               return "0 km";
             })()}
             <Text style={tw.style(`text-base-green`)}>
+              {"  "}
               {(() => {
                 let duration: string | number | undefined;
                 if (itemData?.trip_duration?.text) duration = itemData.trip_duration.text;

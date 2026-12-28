@@ -25,6 +25,20 @@ const STALE_SEARCHING_MINUTES = 30;
  * as a no-show, refund the rider's escrow hold in full and free the driver.
  */
 const STALE_PRE_PICKUP_MINUTES = 12;
+/** A driver waiting at the pickup with a live phone is not a no-show. Give the rider this long to come out. */
+const MAX_PICKUP_WAIT_MINUTES = 30;
+
+/** The driver marked arrived, is still inside the wait limit, and their phone is still reporting. */
+async function isDriverWaitingAtPickup(ride) {
+  if (ride.status !== 'arrived' || !ride.driver || !ride.arrivedAt) return false;
+  if (Date.now() - new Date(ride.arrivedAt).getTime() > MAX_PICKUP_WAIT_MINUTES * 60 * 1000) return false;
+  return Boolean(
+    await Driver.exists({
+      _id: ride.driver,
+      'currentLocation.lastUpdated': { $gt: new Date(Date.now() - STALE_PRE_PICKUP_MINUTES * 60 * 1000) },
+    })
+  );
+}
 
 function stopRideAutomationTimers(rideId) {
   const id = rideId?.toString?.() || String(rideId || '');
@@ -140,6 +154,70 @@ export async function flagRideAsStaleTimeout(ride, stillStale = {}) {
   }
 
   return true;
+}
+
+/** How long after losing signal a driver can still pick the trip up again. */
+const RESUME_WINDOW_MS = 3 * 60 * 60 * 1000;
+
+/**
+ * The driver is back after their trip was closed for lost signal: reopen it, so they can end it and be paid. Without
+ * this a dead zone of 15 minutes takes the trip away from both apps for good.
+ * Not when it is old, was reviewed by an admin, or either person is on another trip by now.
+ */
+export async function resumeTimedOutTrip(driverId) {
+  const closedForSignal = {
+    driver: driverId,
+    status: 'issue_flagged',
+    completed_by: 'system',
+    completion_reason: 'timeout',
+    updatedAt: { $gt: new Date(Date.now() - RESUME_WINDOW_MS) },
+  };
+  const ride = await Ride.findOne(closedForSignal).sort({ updatedAt: -1 }).select('_id rider').lean();
+  if (!ride) return null;
+  const [driverBusy, riderBusy] = await Promise.all([
+    Ride.findActiveRideForDriver(driverId),
+    Ride.findActiveRideForRider(ride.rider),
+  ]);
+  if (driverBusy || riderBusy) return null;
+
+  const now = new Date();
+  const resumed = await Ride.findOneAndUpdate(
+    { ...closedForSignal, _id: ride._id },
+    {
+      $set: { status: 'in-progress', completed_by: null, completion_reason: null, flag: null, lastDriverLocationAt: now },
+      $push: { statusHistory: { status: 'in-progress', timestamp: now, note: 'Driver back online; trip resumed' } },
+    },
+    { new: true }
+  );
+  if (!resumed) return null;
+
+  await Driver.updateOne({ _id: driverId }, { $set: { isAvailable: false } });
+  logger.info(`Trip ${ride._id} resumed: driver ${driverId} is back online`);
+  const rideId = ride._id.toString();
+  await emitTripEventToRiderAndDriver(resumed, 'trip:driver_online', { rideId, resumed: true });
+  try {
+    await logRideAudit({
+      rideId: ride._id,
+      action: 'driver_reconnected',
+      initiatedBy: null,
+      initiatedByRole: 'system',
+      details: { resumedFrom: 'issue_flagged' },
+    });
+    const { sendToUser } = await import('./notificationService.js');
+    await sendToUser(ride.rider, 'rider', {
+      title: 'Your trip is back on',
+      message: 'Your driver is connected again, so your trip continues.',
+      type: 'alert',
+      priority: 'high',
+      screen: 'home',
+      ride_id: ride._id,
+      event_key: 'trip_resumed',
+      data: { subType: 'trip_resumed', rideId },
+    });
+  } catch (err) {
+    logger.warn(`Trip resumed notice failed for ride ${rideId}: ${err.message}`);
+  }
+  return resumed;
 }
 
 class StaleTripService {
@@ -272,6 +350,8 @@ class StaleTripService {
       const stuckPrePickupRides = await Ride.find({
         status: { $in: ['accepted', 'driver_en_route', 'arrived'] },
         updatedAt: { $lt: prePickupCutoff },
+        // A booking is accepted long before its pickup: the driver is only late once that time has passed.
+        $or: [{ isScheduled: { $ne: true } }, { scheduledAt: null }, { scheduledAt: { $lt: prePickupCutoff } }],
       }).select(
         '_id rider driver status paymentMethod paymentStatus fare statusHistory acceptedAt arrivedAt completed_by completion_reason cancellation'
       );
@@ -284,6 +364,7 @@ class StaleTripService {
 
       for (const ride of stuckPrePickupRides) {
         try {
+          if (await isDriverWaitingAtPickup(ride)) continue;
           await autoCancelStuckPrePickupRide(ride, prePickupCutoff);
         } catch (err) {
           logger.error(`Failed to auto-cancel stuck ride ${ride?._id}: ${err.message}`);
@@ -413,7 +494,9 @@ async function autoCancelStuckPrePickupRide(ride, cutoff) {
         const { sendToUser } = await import('./notificationService.js');
         await sendToUser(driverDoc.user, 'driver', {
           title: 'Ride auto-cancelled',
-          message: `A ride was auto-cancelled by the system after ${STALE_PRE_PICKUP_MINUTES}m of no progress.`,
+          message: wasArrived
+            ? 'The trip never started, so it was cancelled. You can take new rides now.'
+            : `A ride was auto-cancelled by the system after ${STALE_PRE_PICKUP_MINUTES}m of no progress.`,
           type: 'alert',
           priority: 'normal',
           ride_id: rideId,

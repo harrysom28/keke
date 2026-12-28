@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef } from "react";
 import {
   Animated,
   Modal,
+  Platform,
   Pressable,
   StyleSheet,
   Text,
@@ -29,6 +30,9 @@ export default function NotificationAlert({
 
   const duration = payload?.duration_ms ?? 6000;
   const isCritical = payload?.priority === "critical";
+  // The parent passes a new function on every render, which must not restart the timer below.
+  const onDismissRef = useRef(onDismiss);
+  onDismissRef.current = onDismiss;
 
   useEffect(() => {
     if (!visible || !payload) {
@@ -46,18 +50,18 @@ export default function NotificationAlert({
         mass: 0.9,
       }),
       Animated.timing(overlayOpacity, {
-        toValue: isCritical ? 1 : 0.25,
+        toValue: isCritical ? 0.6 : 0.25,
         duration: 180,
         useNativeDriver: true,
       }),
     ]).start();
 
     const timer = setTimeout(() => {
-      onDismiss();
+      onDismissRef.current();
     }, duration);
 
     return () => clearTimeout(timer);
-  }, [duration, isCritical, onDismiss, overlayOpacity, payload, translateY, visible]);
+  }, [duration, isCritical, overlayOpacity, payload, translateY, visible]);
 
   const iconName = useMemo(() => {
     if (payload?.screen === "wallet") return "wallet-outline";
@@ -69,13 +73,7 @@ export default function NotificationAlert({
     return null;
   }
 
-  return (
-    <Modal
-      transparent
-      visible={visible}
-      animationType="none"
-      onRequestClose={onDismiss}
-    >
+  const content = (
       <Pressable
         style={styles.modalContainer}
         onPress={isCritical ? onDismiss : undefined}
@@ -144,11 +142,31 @@ export default function NotificationAlert({
           </View>
         </Animated.View>
       </Pressable>
+  );
+
+  // iOS shows one native modal at a time and drops any other opened meanwhile. As a Modal, this
+  // pop-up ("Collect ₦850 cash") kept the driver's trip summary from ever appearing.
+  if (Platform.OS === "ios") {
+    return visible ? <View style={styles.iosOverlay}>{content}</View> : null;
+  }
+
+  return (
+    <Modal
+      transparent
+      visible={visible}
+      animationType="none"
+      onRequestClose={onDismiss}
+    >
+      {content}
     </Modal>
   );
 }
 
 const styles = StyleSheet.create({
+  iosOverlay: {
+    ...StyleSheet.absoluteFillObject,
+    zIndex: 10000,
+  },
   modalContainer: {
     flex: 1,
     justifyContent: "flex-end",

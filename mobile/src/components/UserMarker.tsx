@@ -16,6 +16,7 @@ interface UserMarkerProps {
   longitude: number;
   /** Degrees clockwise from north; invalid values fall back to 0 (cone points north). */
   heading?: number | null;
+  zIndex?: number;
 }
 
 /** Build a triangular sector pointing “north” in SVG space (before Marker rotation). */
@@ -66,7 +67,7 @@ function UserPuck() {
   );
 }
 
-function UserMarkerComponent({ latitude, longitude, heading }: UserMarkerProps) {
+function UserMarkerComponent({ latitude, longitude, heading, zIndex }: UserMarkerProps) {
   const rotation = useMemo(() => {
     if (heading == null || Number.isNaN(heading)) return 0;
     const h = heading % 360;
@@ -81,7 +82,7 @@ function UserMarkerComponent({ latitude, longitude, heading }: UserMarkerProps) 
       anchor={{ x: 0.5, y: 0.5 }}
       flat
       tracksViewChanges={false}
-      zIndex={1000}
+      zIndex={zIndex}
     >
       {/* Custom SVG ignores Marker `rotation` on some platforms; rotate the view (clockwise from north, same as maps). */}
       <View

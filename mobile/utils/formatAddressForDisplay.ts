@@ -24,8 +24,9 @@ export function formatAddressForDisplay(address: string | null | undefined): For
   const trimmed = address.trim();
   if (!trimmed) return { primary: "", secondary: "", full: "" };
 
-  // Remove plus codes like "84F7+MFJ," or "84F7+MFJ " at the start
-  const cleaned = trimmed.replace(/^[A-Z0-9+]+\s*,?\s*/i, "").trim();
+  // Remove plus codes like "84F7+MFJ," or "84F7+MFJ " at the start (the "+" is what marks one:
+  // without it this ate the first word of every address)
+  const cleaned = trimmed.replace(/^[A-Z0-9]{2,8}\+[A-Z0-9]{2,3}(?![A-Z0-9])\s*,?\s*/i, "").trim();
 
   const parts = cleaned.split(",").map((p) => p.trim()).filter(Boolean);
 

@@ -25,7 +25,7 @@ export function mapPusherPayloadToOffer(
     | undefined;
   const rideIdStr = String(raw.ride_id ?? "");
   const expiresSec = Number(raw.offer_expires_in ?? 60);
-  const fare = raw.fare;
+  const fare = raw.cost ?? raw.fare;
 
   return {
     ride_id: rideIdStr,
@@ -64,7 +64,7 @@ export function mapApiOfferToRide(
   offerRide: Record<string, unknown>
 ): Partial<TDriverActiveRide> {
   const rideIdStr = String(offerRide.ride_id ?? "").trim();
-  const fareNum = Number(offerRide.fare ?? offerRide.cost ?? 0);
+  const fareNum = Number(offerRide.cost ?? offerRide.fare ?? 0);
   const expiresSec = Number(offerRide.offer_expires_in ?? 60);
 
   return {

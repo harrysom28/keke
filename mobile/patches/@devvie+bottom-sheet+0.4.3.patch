@@ -1,8 +1,8 @@
 diff --git a/node_modules/@devvie/bottom-sheet/src/components/bottomSheet/index.tsx b/node_modules/@devvie/bottom-sheet/src/components/bottomSheet/index.tsx
-index 0000000..1111111 100644
+index 6ee9a60..9ba794a 100644
 --- a/node_modules/@devvie/bottom-sheet/src/components/bottomSheet/index.tsx
 +++ b/node_modules/@devvie/bottom-sheet/src/components/bottomSheet/index.tsx
-@@ -119,18 +119,23 @@
+@@ -119,18 +119,23 @@ const BottomSheet = forwardRef<BottomSheetMethods, BottomSheetProps>(
      );
  
      // Animation utility
@@ -35,7 +35,7 @@ index 0000000..1111111 100644
          },
          animateContainerHeight(toValue: ToValue, duration: number = 0) {
            return Animated.timing(_animatedContainerHeight, {
-@@ -160,19 +165,18 @@
+@@ -160,19 +165,18 @@ const BottomSheet = forwardRef<BottomSheetMethods, BottomSheetProps>(
                customEasingFunction && typeof customEasingFunction === 'function'
                  ? customEasingFunction
                  : animationType === ANIMATIONS.SLIDE
@@ -65,3 +65,33 @@ index 0000000..1111111 100644
  
      const interpolatedOpacity = useMemo(
        () =>
+@@ -206,6 +210,9 @@ const BottomSheet = forwardRef<BottomSheetMethods, BottomSheetProps>(
+             newHeight,
+             newHeight > curHeight ? openDuration : closeDuration
+           ).start();
++      } else if (sheetOpen) {
++        // Already at this height, but an earlier resize may still be running towards another one.
++        _animatedHeight.stopAnimation();
+       }
+       return newHeight;
+     }, [
+diff --git a/node_modules/@devvie/bottom-sheet/src/hooks/useHandleAndroidBackButtonClose/index.ts b/node_modules/@devvie/bottom-sheet/src/hooks/useHandleAndroidBackButtonClose/index.ts
+index 6f4ac81..7edb073 100644
+--- a/node_modules/@devvie/bottom-sheet/src/hooks/useHandleAndroidBackButtonClose/index.ts
++++ b/node_modules/@devvie/bottom-sheet/src/hooks/useHandleAndroidBackButtonClose/index.ts
+@@ -18,12 +18,9 @@ const useHandleAndroidBackButtonClose: UseHandleAndroidBackButtonClose = (
+   const handler = useRef<NativeEventSubscription>();
+   useEffect(() => {
+     handler.current = BackHandler.addEventListener('hardwareBackPress', () => {
+-      if (sheetOpen) {
+-        if (shouldClose) {
+-          closeSheet?.();
+-        }
+-        return true; // prevent back press event bubbling as long as sheet is open
+-      } else return false; // when sheet is closed allow bubbling
++      if (!sheetOpen || !shouldClose) return false; // let the screen's own back handler run
++      closeSheet?.();
++      return true;
+     });
+     return () => {
+       handler.current?.remove?.();

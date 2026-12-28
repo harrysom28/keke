@@ -2,6 +2,7 @@ import * as Location from "expo-location";
 import { Platform } from "react-native";
 
 import { bearingBetweenDegrees, haversineMeters } from "@/utils/haversine";
+import { watchPosition } from "@/utils/watchPosition";
 
 export interface LocationUpdate {
   latitude: number;
@@ -56,7 +57,7 @@ class LocationEngineClass {
       permission = await Location.requestForegroundPermissionsAsync();
     }
     if (permission.status !== Location.PermissionStatus.GRANTED) return false;
-    this.subscription = await Location.watchPositionAsync(
+    this.subscription = await watchPosition(
       {
         accuracy: Location.Accuracy.BestForNavigation,
         distanceInterval: 5,

@@ -1,16 +1,18 @@
 import React, { memo, useEffect, useRef } from "react";
 import { AnimatedRegion, Marker } from "react-native-maps";
 
+import { KekeIcon, useBriefRedraw } from "@/components/map/KekeIcon";
+
 export interface LiveDriverMarkerProps {
   latitude: number;
   longitude: number;
-  heading?: number | null;
+  zIndex?: number;
 }
 
 function LiveDriverMarkerComponent({
   latitude,
   longitude,
-  heading,
+  zIndex,
 }: LiveDriverMarkerProps) {
   const coordinate = useRef(
     new AnimatedRegion({
@@ -34,21 +36,18 @@ function LiveDriverMarkerComponent({
       .start();
   }, [latitude, longitude, coordinate]);
 
-  const rotation =
-    typeof heading === "number" && !Number.isNaN(heading) && heading >= 0
-      ? heading
-      : 0;
+  const redraw = useBriefRedraw();
 
   return (
     <Marker.Animated
       coordinate={coordinate}
       anchor={{ x: 0.5, y: 0.5 }}
-      flat
-      rotation={rotation}
-      tracksViewChanges={false}
-      image={require("@images/keke-svg.png")}
+      zIndex={zIndex}
+      tracksViewChanges={redraw}
       cluster={false}
-    />
+    >
+      <KekeIcon assigned />
+    </Marker.Animated>
   );
 }
 
@@ -56,6 +55,5 @@ export const LiveDriverMarker = memo(
   LiveDriverMarkerComponent,
   (prev, next) =>
     prev.latitude === next.latitude &&
-    prev.longitude === next.longitude &&
-    prev.heading === next.heading
+    prev.longitude === next.longitude
 );

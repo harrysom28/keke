@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { pickupIsNear } from '../utils/scheduledRide.js';
 
 const rideSchema = new mongoose.Schema(
   {
@@ -229,6 +230,11 @@ const rideSchema = new mongoose.Schema(
     },
     scheduledAt: {
       type: Date,
+      default: null,
+    },
+    // The driver already reminded of this booking, so each driver is reminded once
+    pickupReminderFor: {
+      type: mongoose.Schema.Types.ObjectId,
       default: null,
     },
     // Status timestamps
@@ -494,14 +500,11 @@ rideSchema.statics.findActiveRideForRider = async function (riderId) {
         'in-progress',
       ],
     },
-    // Mirror driver-side semantics: future scheduled pickups should not block map/hydration quirks,
-    // but trips whose pickup window has arrived behave like active rides.
-    $or: [
-      { status: { $ne: 'scheduled' } },
-      {
-        status: 'scheduled',
-        $or: [{ scheduledAt: { $lte: now } }, { scheduledAt: null }, { scheduledAt: { $exists: false } }],
-      },
+    // Same rule as the driver side: a booking for later is not a trip yet. One still without a driver only counts
+    // once its time has come.
+    $and: [
+      pickupIsNear(now),
+      { $or: [{ status: { $ne: 'scheduled' } }, { scheduledAt: { $lte: now } }, { scheduledAt: null }] },
     ],
   })
     .populate({
@@ -522,13 +525,7 @@ rideSchema.statics.findActiveRideForDriver = async function (driverId) {
   return this.findOne({
     driver: driverId,
     status: { $in: ['accepted', 'driver_en_route', 'arrived', 'in-progress'] },
-    $or: [
-      { isScheduled: { $ne: true } },
-      {
-        isScheduled: true,
-        $or: [{ scheduledAt: { $lte: now } }, { scheduledAt: null }, { scheduledAt: { $exists: false } }],
-      },
-    ],
+    ...pickupIsNear(now),
   })
     .populate('rider', 'name phone profileImage rating')
     .populate('vehicleType')

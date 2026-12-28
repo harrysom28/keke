@@ -4,6 +4,7 @@
  */
 
 import { UserMessages } from "@/constants/userMessages";
+import { isNoResponseError } from "@/utils/connectivity";
 
 export interface ErrorLike {
   message?: string;
@@ -105,6 +106,10 @@ export const getErrorMessage = (
 
   if (typeof error === "string") {
     return error.trim() || fallback;
+  }
+
+  if (isNoResponseError(error)) {
+    return UserMessages.networkError;
   }
 
   if (error && typeof error === "object" && "response" in error) {

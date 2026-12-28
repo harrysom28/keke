@@ -1,4 +1,5 @@
 import Driver from '../models/Driver.js';
+import { isScheduledRideInDispatchWindow } from '../utils/scheduledRide.js';
 
 /**
  * Return a driver to the matching pool after a trip ends, is cancelled, or is flagged.
@@ -37,6 +38,17 @@ export async function restoreDriverAvailabilityAfterTrip(driverIdOrDoc) {
     }
   );
   return true;
+}
+
+/**
+ * A driver lost a booking (cancelled by either side). Put them back in the pool only if that booking was keeping them
+ * busy: one for later was not, and forcing them online would offer rides to a driver who is offline or on another trip.
+ */
+export async function releaseDriverFromBooking(driverId, { isScheduled, scheduledAt } = {}) {
+  if (isScheduled && !isScheduledRideInDispatchWindow(scheduledAt)) return false;
+  const Ride = (await import('../models/Ride.js')).default;
+  if (await Ride.findActiveRideForDriver(driverId)) return false;
+  return restoreDriverAvailabilityAfterTrip(driverId);
 }
 
 /**

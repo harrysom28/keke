@@ -74,7 +74,7 @@ import {
 import { getGreeting } from "@/lib/getGreeting";
 import { router, useLocalSearchParams } from "expo-router";
 import CustomPlacesAutocomplete from "@/components/CustomPlacesAutocomplete";
-import { getErrorMessage, isRateLimitError } from "@/utils/errorHandler";
+import { getErrorMessage } from "@/utils/errorHandler";
 import logger from "@/utils/logger";
 import { safeShowMessage } from "@/utils/safeShowMessage";
 import tw from "@/lib/tailwind";
@@ -85,8 +85,12 @@ import { useIsFocused } from "@react-navigation/native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import usePusherChannel from "@/hooks/usePusherChannel";
 import { useRoute } from "@/hooks/useRoute";
-import { haversineKm, haversineMeters } from "@/utils/haversine";
+import { haversineMeters } from "@/utils/haversine";
 import { useFocusRefresh } from "@/hooks/useFocusRefresh";
+import { useOnResume } from "@/hooks/useConnectivity";
+import { getLocalBookingDateAndTime } from "@/lib/formatBookingDateTime";
+import { isTemporaryFailure } from "@/utils/connectivity";
+import { frameMap, type MapArea } from "@/utils/frameMap";
 import { invalidateRecentPlacesCache } from "@/utils/recentPlacesCache";
 import { invalidateWalletCache } from "@/utils/walletCache";
 import { requestManager } from "@/utils/requestManager";
@@ -97,7 +101,6 @@ import {
 } from "@/utils/rideCancellation";
 
 // Max distance (km) for fitting map to route; beyond this we center on pickup to avoid continental zoom
-const MAX_FIT_DISTANCE_KM = 150;
 
 /** IDs user cancelled — hide from home preview until list no longer returns them (API can lag behind cancel). */
 const SUPPRESSED_HOME_SCHEDULE_IDS_KEY = "suppressedHomeScheduleBookingIds";
@@ -169,42 +172,6 @@ function readMapPin(point: unknown): { latitude: number; longitude: number } | n
   return { latitude, longitude };
 }
 
-function fitMapToPair(
-  map: { animateToRegion?: (region: object, duration?: number) => void } | null | undefined,
-  a: { latitude: number; longitude: number },
-  b: { latitude: number; longitude: number }
-): boolean {
-  if (!map?.animateToRegion) return false;
-  if (
-    !Number.isFinite(a.latitude) ||
-    !Number.isFinite(a.longitude) ||
-    !Number.isFinite(b.latitude) ||
-    !Number.isFinite(b.longitude) ||
-    (Math.abs(a.latitude) < 0.01 && Math.abs(a.longitude) < 0.01) ||
-    (Math.abs(b.latitude) < 0.01 && Math.abs(b.longitude) < 0.01)
-  ) {
-    return false;
-  }
-  const distanceKm = haversineKm(a, b);
-  if (distanceKm <= MAX_FIT_DISTANCE_KM) {
-    map.animateToRegion(
-      {
-        latitude: (a.latitude + b.latitude) / 2,
-        longitude: (a.longitude + b.longitude) / 2,
-        latitudeDelta: Math.max(Math.abs(a.latitude - b.latitude) * 2.5, 0.015),
-        longitudeDelta: Math.max(Math.abs(a.longitude - b.longitude) * 2.5, 0.015),
-      },
-      600
-    );
-  } else {
-    map.animateToRegion(
-      { latitude: a.latitude, longitude: a.longitude, ...mapDelta },
-      400
-    );
-  }
-  return true;
-}
-
 interface ILocation {
   name: string;
   lat: string;
@@ -272,7 +239,6 @@ export default function HomeScreen() {
   const {
     isBooking,
     requestOpenBookRide,
-    subscription,
     ride: reduxRide,
     unread_count,
     pendingOpenChatRideId,
@@ -292,7 +258,7 @@ export default function HomeScreen() {
   /** Dedupe heavy UI (sheet open, map fit, trigger) when active-ride polls return the same logical state */
   const lastActiveRideUiKeyRef = useRef<string>("");
   /** Skip first notificationEvent effect run so rehydrated stale latest_notification does not toast or trigger ride refresh */
-  const notificationEventMountGuardRef = useRef(false);
+  const handledNotificationRef = useRef(notificationEvent);
   /** Set to true right after confirm-ride succeeds so a null active-ride response doesn't immediately
    *  wipe state — the DB write may still be propagating (replica lag) or the first poll fires too fast. */
   const justBookedRef = useRef(false);
@@ -310,6 +276,8 @@ export default function HomeScreen() {
   /** When Pusher/socket fires during an in-flight GET or inside the min-interval window, run again once. */
   const pendingGetActiveRideRef = useRef(false);
   const GET_ACTIVE_RIDE_MIN_MS = 2500;
+  const getActiveRideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const getActiveRideRef = useRef<() => void>(() => {});
   const locationRef = useRef({ latitude: 0, longitude: 0 });
   const {
     location,
@@ -360,6 +328,8 @@ export default function HomeScreen() {
   }, [ride?.data?.waiting]);
   const tripCompletedRef = useRef(false);
   const rideScreenRef = useRef<string>("");
+  const presentedSummaryRef = useRef("");
+  const settlingTripRef = useRef("");
   useEffect(() => {
     tripCompletedRef.current = tripCompleted;
   }, [tripCompleted]);
@@ -523,6 +493,13 @@ export default function HomeScreen() {
 
   const openPostRideSummary = useCallback(
     (snapshot: Partial<TRide> & Record<string, unknown>) => {
+      // The end of a trip is announced on several channels; present it once, and never pull the
+      // rider back from the review step.
+      const endedId = String(snapshot.ride_id ?? snapshot._id ?? tempRef.current?.ride_id ?? "");
+      const alreadyOpen = ["SUMMARY", "REVIEW"].includes(rideScreenRef.current);
+      if (endedId && alreadyOpen && presentedSummaryRef.current === endedId) return;
+      presentedSummaryRef.current = endedId;
+
       const applyFareFields = (
         record: TRide & Record<string, unknown>
       ): TRide & Record<string, unknown> => {
@@ -643,6 +620,35 @@ export default function HomeScreen() {
     [dispatch]
   );
 
+  /**
+   * The server says there is no active trip, but one is on screen: it ended while this phone was offline or missed the
+   * live message. If it was completed, show the summary (fare, rating) instead of letting the trip vanish.
+   */
+  const settleEndedTrip = useCallback(
+    async (rideId: string, clear: () => void) => {
+      if (settlingTripRef.current === rideId) return;
+      settlingTripRef.current = rideId;
+      try {
+        const { data } = await apiClient.get(`rides/${rideId}`);
+        const detail = data?.data?.ride ?? data?.ride ?? data?.data ?? null;
+        // The live message may have arrived meanwhile, or the rider moved on.
+        const shown = String(tempRef.current?.ride_id ?? "");
+        if (["SUMMARY", "REVIEW"].includes(rideScreenRef.current) || (shown && shown !== rideId)) return;
+        if (String(detail?.status ?? "").toLowerCase() === "completed") {
+          openPostRideSummary({ ...detail, ride_id: rideId });
+          return;
+        }
+        clear();
+      } catch (err) {
+        // Offline again: keep the trip on screen, the next refresh asks once more.
+        if (!isTemporaryFailure(err)) clear();
+      } finally {
+        settlingTripRef.current = "";
+      }
+    },
+    [openPostRideSummary]
+  );
+
   useEffect(() => {
     if (!pendingOpenChatRideId) return;
     const rid =
@@ -690,6 +696,9 @@ export default function HomeScreen() {
   const mapGestureActiveRef = useRef(false);
   const pendingLocationFitRef = useRef(false);
   const [locationFitKick, setLocationFitKick] = useState(0);
+  const visibleAreaRef = useRef<MapArea | null>(null);
+  /** Height of the find-ride or trip sheet while it is open, 0 when closed. */
+  const [sheetCover, setSheetCover] = useState(0);
   const lastActiveCameraFitRef = useRef<{
     at: number;
     lat: number;
@@ -703,7 +712,7 @@ export default function HomeScreen() {
       return;
     }
     const point = activeCameraTarget === "pickup" ? maps.origin : maps.destination;
-    const frameKey = `${activeCameraTarget}:${point.latitude.toFixed(5)},${point.longitude.toFixed(5)}`;
+    const frameKey = `${activeCameraTarget}:${point.latitude.toFixed(5)},${point.longitude.toFixed(5)}|${sheetCover}`;
     const tick = () => {
       if (mapGestureActiveRef.current) return;
       const prev = lastActiveCameraFitRef.current;
@@ -716,11 +725,13 @@ export default function HomeScreen() {
         : Infinity;
       const elapsed = prev ? now - prev.at : Infinity;
       const frameChanged = prev != null && prev.target !== frameKey;
-      if (prev && !frameChanged && elapsed < 10_000 && movedM < 100) return;
-      const fitted = fitMapToPair(
-        mapRef.current as { animateToRegion?: (region: object, duration?: number) => void } | null,
+      // Only when the keke has moved on: re-framing on a timer kept undoing the rider's own zoom.
+      if (prev && !frameChanged && (elapsed < 5_000 || movedM < 100)) return;
+      const fitted = frameMap(
+        mapRef.current,
         { latitude: driverLiveLat, longitude: driverLiveLng },
-        point
+        point,
+        visibleAreaRef.current
       );
       if (!fitted) return;
       lastActiveCameraFitRef.current = {
@@ -730,10 +741,15 @@ export default function HomeScreen() {
         target: frameKey,
       };
     };
-    tick();
+    // A moment later, so the sheet height has settled and the map has its new padding.
+    const first = setTimeout(tick, 120);
     const id = setInterval(tick, 1000);
-    return () => clearInterval(id);
+    return () => {
+      clearTimeout(first);
+      clearInterval(id);
+    };
   }, [
+    sheetCover,
     deferRouteFit,
     activeCameraTarget,
     driverLiveLat,
@@ -763,7 +779,7 @@ export default function HomeScreen() {
     }
     pendingLocationFitRef.current = false;
     if (draftPickup && draftDropoff) {
-      fitMapToPair(map, draftPickup, draftDropoff);
+      frameMap(map, draftPickup, draftDropoff, visibleAreaRef.current);
       return;
     }
     if (draftPickup) {
@@ -835,8 +851,6 @@ export default function HomeScreen() {
 
   const animateToMapDirections = (item: IARide["data"]["waiting"]) => {
     if (item?.origin?.lat && item?.destination?.lat) {
-      // Use tighter zoom to show better street-level detail (matches screenshot)
-      let mapDelta = { latitudeDelta: 0.015, longitudeDelta: 0.015 };
       let origin = {
         latitude: parseFloat(item?.origin?.lat),
         longitude: parseFloat(item?.origin?.long),
@@ -845,13 +859,6 @@ export default function HomeScreen() {
         latitude: parseFloat(item?.destination?.lat as string),
         longitude: parseFloat(item?.destination?.long as string),
       };
-
-      mapRef.current?.animateToRegion({
-        latitude: (origin.latitude + destination.latitude) / 2,
-        longitude: (origin.longitude + destination.longitude) / 2,
-        latitudeDelta: Math.max(Math.abs(origin.latitude - destination.latitude) * 2.5, 0.015),
-        longitudeDelta: Math.max(Math.abs(origin.longitude - destination.longitude) * 2.5, 0.015),
-      }, 600);
 
       // Set maps state with clean coordinate objects (no mapDelta)
       setMaps({
@@ -973,7 +980,7 @@ export default function HomeScreen() {
           let bookingTime = '';
           
           if (scheduledAt && !isNaN(scheduledAt.getTime())) {
-            bookingDate = scheduledAt.toISOString().split('T')[0];
+            bookingDate = getLocalBookingDateAndTime(scheduledAt).booking_date;
             bookingTime = scheduledAt.toTimeString().split(' ')[0].substring(0, 5);
           } else {
             // Fallback to booking_date and booking_time if available
@@ -1007,6 +1014,7 @@ export default function HomeScreen() {
           // Try multiple sources in order of preference
           const dropoffSources = [
             bookingData.dropoff?.address,
+            bookingData.dropoffLocation?.address,
             bookingData.dropoff_location,
             bookingData.dropoff?.name,
             bookingData.dropoff?.location?.address,
@@ -1032,6 +1040,7 @@ export default function HomeScreen() {
           // Try multiple sources in order of preference
           const pickupSources = [
             bookingData.pickup?.address,
+            bookingData.pickupLocation?.address,
             bookingData.pickup_location,
             bookingData.pickup?.name,
             bookingData.pickup?.location?.address,
@@ -1059,6 +1068,7 @@ export default function HomeScreen() {
             booking_date: bookingDate,
             booking_time: bookingTime,
             scheduled_at: bookingData.scheduled_at || bookingData.scheduledAt || null,
+            rider_total: bookingData.rider_total ?? null,
             // Extract fare/cost - handle both number and fare object
             fare: (() => {
               if (typeof bookingData.fare === 'number') return bookingData.fare;
@@ -1131,11 +1141,10 @@ export default function HomeScreen() {
       })
       .catch((err) => {
         const status = err?.response?.status || err?.status;
-        
-        // Silently handle 401 errors - token refresh should happen automatically via API client
-        if (status === 401) {
-          logger.debug('Authentication error (401) - token refresh should handle this');
-          setBooking({});
+
+        // Nothing was learned about the booking, so keep showing the one we know.
+        if (isTemporaryFailure(err)) {
+          logger.debug("Active booking not refreshed - keeping the last known one", { status });
           return;
         }
         
@@ -1328,6 +1337,15 @@ export default function HomeScreen() {
       const st = String(
         payload?.internal_status ?? payload?.status ?? ""
       ).toLowerCase();
+      const cancelledId = String(payload?.ride_id ?? payload?.rideId ?? "");
+      const trackedId = String(
+        tempRef.current?.ride_id ?? rideWaitingRef.current?.ride_id ?? ""
+      );
+      if (cancelledId && trackedId && cancelledId !== trackedId) {
+        // A later booking was cancelled; the trip on screen carries on.
+        getActiveBooking();
+        return;
+      }
       const rematching = st === "searching" || st === "requested";
       const actor = resolveRideCancelledActor(payload);
 
@@ -1386,7 +1404,12 @@ export default function HomeScreen() {
     const now = Date.now();
     if (now - getActiveRideLastStartRef.current < GET_ACTIVE_RIDE_MIN_MS) {
       logger.debug("getActiveRide coalesced — fired within min-interval window");
-      pendingGetActiveRideRef.current = true;
+      if (!getActiveRideTimerRef.current) {
+        getActiveRideTimerRef.current = setTimeout(() => {
+          getActiveRideTimerRef.current = null;
+          getActiveRideRef.current();
+        }, GET_ACTIVE_RIDE_MIN_MS - (now - getActiveRideLastStartRef.current));
+      }
       return;
     }
     getActiveRideInFlightRef.current = true;
@@ -1466,8 +1489,15 @@ export default function HomeScreen() {
             setTimeout(getActiveRide, 3_000);
             return;
           }
-          clearRideState();
-          activeRideSheetRef?.current?.close();
+          const clear = () => {
+            clearRideState();
+            activeRideSheetRef?.current?.close();
+          };
+          const endedId = String(
+            temp?.ride_id ?? localW?.ride_id ?? localW?._id ?? reduxW?.ride_id ?? reduxW?._id ?? ""
+          );
+          if (endedId && presentedSummaryRef.current !== endedId) settleEndedTrip(endedId, clear);
+          else clear();
         };
 
         if (!hasRidePayload) {
@@ -1579,13 +1609,25 @@ export default function HomeScreen() {
               },
             });
           }
-          dispatch(
-            setAppData({
-              isBooking: true,
-            })
-          );
+          // Polling also carries the driver's position, so the map keeps moving without Pusher.
+          const lastSeen = (rideRecord.driver as { last_location?: { lat?: number; lng?: number } } | null)
+            ?.last_location;
+          if (Number.isFinite(lastSeen?.lat) && Number.isFinite(lastSeen?.lng)) {
+            dispatch(
+              setRideUtils({
+                driverLiveLocation: {
+                  lat: lastSeen!.lat!,
+                  lng: lastSeen!.lng!,
+                  heading: (driverLiveForMap as { heading?: number | null } | null)?.heading ?? null,
+                },
+              })
+            );
+          }
 
           if (uiChanged) {
+            // Only when something changed: doing this on every poll hid the header
+            // behind a trip sheet the rider had already minimised.
+            dispatch(setAppData({ isBooking: true }));
             animateToMapDirections(
               (reconciledSnapshot ?? rideData) as unknown as IARide["data"]["waiting"]
             );
@@ -1612,12 +1654,10 @@ export default function HomeScreen() {
         clearTimeout(timeoutId);
         const status = err?.response?.status || err?.status;
         
-        // Silently handle 401 errors - token refresh should happen automatically via API client
-        if (status === 401) {
-          // Token refresh is handled by the API client interceptor automatically.
-          // Do NOT clear ride state here — the interceptor will retry the request
-          // with a new token and getActiveRide will be called again via the retry.
-          logger.debug('Authentication error (401) - token refresh in progress, skipping clear');
+        // No signal, a busy server or an expiring token says nothing about the trip:
+        // keep it on screen and ask again (polling, or useOnResume when the signal returns).
+        if (isTemporaryFailure(err)) {
+          logger.debug("Active ride not refreshed - keeping the current trip", { status });
           return;
         }
         
@@ -1661,11 +1701,6 @@ export default function HomeScreen() {
           return;
         }
         
-        if (isRateLimitError(err)) {
-          logger.debug('Active ride rate limited (429) — keeping current ride state');
-          return;
-        }
-
         // Log other errors
         logger.error('Active ride error', err, { response: err?.response?.data });
         
@@ -1685,10 +1720,24 @@ export default function HomeScreen() {
         const rerun = pendingGetActiveRideRef.current;
         pendingGetActiveRideRef.current = false;
         if (rerun) {
-          setTimeout(() => getActiveRide(), 0);
+          setTimeout(() => getActiveRideRef.current(), 0);
         }
       });
   };
+  getActiveRideRef.current = getActiveRide;
+  useEffect(
+    () => () => {
+      if (getActiveRideTimerRef.current) clearTimeout(getActiveRideTimerRef.current);
+    },
+    []
+  );
+
+  // Back from the background or from a dead spot: whatever is on screen may be old.
+  useOnResume(() => {
+    if (!token) return;
+    getActiveRide();
+    getActiveBooking();
+  });
 
   useEffect(() => {
     refreshLocationsOnFocus(() => {
@@ -1820,27 +1869,6 @@ export default function HomeScreen() {
       maps.destination.longitude !== destLong
     ) {
       setMaps({ origin: newOrigin, destination: newDest });
-
-      if (mapRef.current && hasValidDestination && !deferRouteFit) {
-        const noWorldView = Math.abs(destLat) >= 0.01 && Math.abs(destLong) >= 0.01;
-        if (noWorldView) {
-          const distanceKm = haversineKm(newOrigin, newDest);
-          if (distanceKm <= MAX_FIT_DISTANCE_KM) {
-            mapRef.current?.animateToRegion({
-              latitude: (newOrigin.latitude + newDest.latitude) / 2,
-              longitude: (newOrigin.longitude + newDest.longitude) / 2,
-              latitudeDelta: Math.max(Math.abs(newOrigin.latitude - newDest.latitude) * 2.5, 0.015),
-              longitudeDelta: Math.max(Math.abs(newOrigin.longitude - newDest.longitude) * 2.5, 0.015),
-            }, 600);
-          } else {
-            (mapRef.current as any).animateToRegion?.({
-              latitude: newOrigin.latitude,
-              longitude: newOrigin.longitude,
-              ...mapDelta,
-            }, 400);
-          }
-        }
-      }
       logger.debug("Home: Updated maps from ride data", { origin: newOrigin, destination: newDest, hasValidDestination });
     }
   }, [
@@ -1960,31 +1988,6 @@ export default function HomeScreen() {
     return () => clearTimeout(id);
   }, [isBooking, hasPickupAndDest, maps.origin.latitude, maps.origin.longitude]);
 
-  // When booking sheet is open with both locations, force map to fit route (avoids stuck world view)
-  useEffect(() => {
-    if (!isBooking || !hasPickupAndDest || !mapRef.current) return;
-    const o = maps.origin;
-    const d = maps.destination;
-    if (o.latitude === 0 || o.longitude === 0 || d.latitude === 0 || d.longitude === 0) return;
-    if (Math.abs(d.latitude) < 0.01 && Math.abs(d.longitude) < 0.01) return;
-    const map = mapRef.current as any;
-    const id = setTimeout(() => {
-      if (mapGestureActiveRef.current) return;
-      const distanceKm = haversineKm(o, d);
-      if (distanceKm <= MAX_FIT_DISTANCE_KM) {
-        mapRef.current?.animateToRegion({
-          latitude: (o.latitude + d.latitude) / 2,
-          longitude: (o.longitude + d.longitude) / 2,
-          latitudeDelta: Math.max(Math.abs(o.latitude - d.latitude) * 2.5, 0.015),
-          longitudeDelta: Math.max(Math.abs(o.longitude - d.longitude) * 2.5, 0.015),
-        }, 600);
-      } else if (map.animateToRegion) {
-        map.animateToRegion({ latitude: o.latitude, longitude: o.longitude, ...mapDelta }, 400);
-      }
-    }, 150);
-    return () => clearTimeout(id);
-  }, [isBooking, hasPickupAndDest, maps.origin.latitude, maps.origin.longitude, maps.destination.latitude, maps.destination.longitude]);
-
   // When user returns to home tab with valid location and no route, center map on current location
   const lastFocusedRef = useRef(false);
   const appStateRef = useRef(AppState.currentState);
@@ -2090,68 +2093,6 @@ export default function HomeScreen() {
       });
   };
 
-  usePusherChannel({
-    channel: `private.payment`,
-    visible: !subscription.receipt,
-    onSubscriptionSucceeded: () => {
-      dispatch(setSubscriptionUtils({ receipt: true }));
-    },
-    onEvent: (event) => {
-      logger.debug(`Payment event received: ${event}`);
-      setTripCompleted(false);
-      setPaymentReceipt(true);
-    },
-  });
-
-  usePusherChannel({
-    channel: `private.started`,
-    visible: !subscription.started,
-    onSubscriptionSucceeded: () => {
-      dispatch(setSubscriptionUtils({ started: true }));
-    },
-    onEvent: (event) => {
-      logger.debug(`Started event received: ${event}`);
-      getActiveRide();
-    },
-  });
-
-  usePusherChannel({
-    channel: `private.driver_cancelled`,
-    visible: !!token,
-    onEvent: (event) => {
-      const payload = parsePusherDataPayload((event as { data?: unknown }).data);
-      logger.info(`Driver cancelled event received: ${String((event as { eventName?: string })?.eventName)}`);
-      handleRideCancelled(payload);
-    },
-  });
-
-  usePusherChannel({
-    channel: `private.completed_ride`,
-    visible: !subscription.trip_completed,
-    onSubscriptionSucceeded: () => {
-      dispatch(setSubscriptionUtils({ trip_completed: true }));
-    },
-    onEvent: (event) => {
-      logger.info(`Completed ride event received: ${event}`);
-      const payload = parsePusherDataPayload(event?.data);
-      const fareRaw = payload?.fare;
-      const rideIdEvt =
-        payload?.ride_id != null ? String(payload.ride_id) : "";
-      const fareStr =
-        fareRaw != null && fareRaw !== ""
-          ? String(Math.round(Number(fareRaw)))
-          : undefined;
-      invalidateRecentPlacesCache();
-      openPostRideSummary({
-        ride_id: rideIdEvt || (tempRef.current?.ride_id as string) || (tempRef.current as { _id?: string })?._id,
-        ...(fareStr ? { cost: fareStr } : {}),
-        ...(payload?.payment_status != null
-          ? { payment_status: payload.payment_status as string }
-          : {}),
-      } as Partial<TRide> & Record<string, unknown>);
-    },
-  });
-
   // Subscribe to ride status updates for active rides
   const activeRideId = temp?.ride_id || (ride?.data?.waiting as any)?.ride_id;
   const rideStatus = String(
@@ -2168,11 +2109,6 @@ export default function HomeScreen() {
       rideStatus !== "cancelled" &&
       rideStatus !== "rejected" &&
       rideStatus !== "issue_flagged",
-    onSubscriptionSucceeded: () => {
-      if (activeRideId) {
-        logger.debug(`Subscribed to ride status updates for ride ${activeRideId}`);
-      }
-    },
     onEvent: (event) => {
       if (!activeRideId) return;
       const name = (event as { eventName?: string })?.eventName;
@@ -2473,7 +2409,7 @@ export default function HomeScreen() {
       // Parse scheduled_at date if available
       const scheduledAt = bookingData.scheduled_at ? new Date(bookingData.scheduled_at) : null;
       const bookingDate = scheduledAt && !isNaN(scheduledAt.getTime()) 
-        ? scheduledAt.toISOString().split('T')[0] 
+        ? getLocalBookingDateAndTime(scheduledAt).booking_date
         : bookingData.booking_date || '';
       const bookingTime = scheduledAt && !isNaN(scheduledAt.getTime())
         ? scheduledAt.toTimeString().split(' ')[0].substring(0, 5)
@@ -2488,6 +2424,7 @@ export default function HomeScreen() {
         booking_date: bookingDate,
         booking_time: bookingTime,
         scheduled_at: bookingData.scheduled_at,
+        rider_total: bookingData.rider_total ?? null,
         // Extract fare/cost - handle both number and fare object
         fare: (() => {
           if (typeof bookingData.fare === 'number') return bookingData.fare;
@@ -2552,7 +2489,7 @@ export default function HomeScreen() {
         // Parse scheduled_at date if available
         const scheduledAt = bookingData.scheduled_at ? new Date(bookingData.scheduled_at) : null;
         const bookingDate = scheduledAt && !isNaN(scheduledAt.getTime()) 
-          ? scheduledAt.toISOString().split('T')[0] 
+          ? getLocalBookingDateAndTime(scheduledAt).booking_date
           : bookingData.booking_date || '';
         const bookingTime = scheduledAt && !isNaN(scheduledAt.getTime())
           ? scheduledAt.toTimeString().split(' ')[0].substring(0, 5)
@@ -2643,10 +2580,9 @@ export default function HomeScreen() {
   };
 
   useEffect(() => {
-    if (!notificationEventMountGuardRef.current) {
-      notificationEventMountGuardRef.current = true;
-      return;
-    }
+    // Once per notification: handling one can change this effect's own callbacks and run it again.
+    if (handledNotificationRef.current === notificationEvent) return;
+    handledNotificationRef.current = notificationEvent;
     logger.debug("Notification event received", { event: notificationEvent });
     const notifSubType =
       notificationEvent?.data?.sub_type ??
@@ -2683,6 +2619,7 @@ export default function HomeScreen() {
       "ride_arrived",
       "ride_started",
       "ride_completed",
+      "trip_resumed",
     ]);
     if (rideLifecycleRefreshKeys.has(notifSubType) && notifRideId) {
       getActiveRide();
@@ -2700,7 +2637,7 @@ export default function HomeScreen() {
       "ride_accepted",
       "ride_cancelled_by_driver",
       "driver_cancelled",
-      ...rideLifecycleRefreshKeys,
+      ...[...rideLifecycleRefreshKeys].filter((key) => key !== "trip_resumed"),
     ]);
     if (
       notificationEvent?.body !== "" &&
@@ -2723,7 +2660,7 @@ export default function HomeScreen() {
   }, [notificationEvent, applyRideAcceptedPatchFn, handleRideCancelled, handleRideFlagged, showDropoffPrompt]);
 
   // Use throttled location update hook to prevent rate limiting
-  const updateLocation = useThrottledLocationUpdate();
+  const updateLocation = useThrottledLocationUpdate(60_000);
 
   useEffect(() => {
     if (isFocused) {
@@ -2826,10 +2763,14 @@ export default function HomeScreen() {
     !isTerminalScheduleListStatus(normalizeBookingListStatus(booking?.status)) &&
     dismissedBookingId !== booking?.booking_id;
 
-  // Card sits under the header with marginTop -44; keep user pin below the overlay.
-  const mapExtraTopPadding = bookingHomePreviewVisible
-    ? Math.round(insets.top + 8 + 52 + Math.max(bookingCardHeight - 44, 0) + 20)
-    : 0;
+  const [ctaHeight, setCtaHeight] = useState(0);
+  const ctaBottom = insets.bottom + 12;
+  const sheetOpenOverMap = sheetCover > 0 || bookRideSheetOpen;
+  // Card sits under the header with marginTop -44; keep the user pin below the overlay.
+  const mapCoveredTop =
+    bookingHomePreviewVisible && !isBooking
+      ? Math.round(insets.top + 8 + 52 + Math.max(bookingCardHeight - 44, 0) + 20)
+      : insets.top + (isBooking ? 24 : 68);
 
   /**
    * Pickup "X min" / arrive-by — only for Find Ride / active WAITING.
@@ -2840,6 +2781,11 @@ export default function HomeScreen() {
     hasPickupAndDest &&
     (isBooking || ride.screen === "WAITING") &&
     !(bookingHomePreviewVisible && !isBooking);
+  // Both labels describe the trip from pickup to drop-off. Once a driver is on the way, "4 min"
+  // over the pickup would read as when the driver arrives, so show them only while choosing a
+  // ride, and the arrival time again once the trip has started.
+  const riderMatched = activeCameraTarget != null;
+  const tripUnderWay = activeCameraTarget === "dropoff";
 
   return (
     <>
@@ -2864,6 +2810,7 @@ export default function HomeScreen() {
         onClose={() => setDropoffPrompt(null)}
         onAnswered={() => getActiveRide()}
       />
+      <Portal>
       <TripCompletedModal
         // saved ride data
         cost={temp.cost}
@@ -2885,6 +2832,7 @@ export default function HomeScreen() {
           setTimeout(() => activeRideSheetRef?.current?.open(), 200);
         }}
       />
+      </Portal>
 
       <DriverBookingSheet
         bottomSheetRef={bookingViewSheetRef}
@@ -2937,19 +2885,15 @@ export default function HomeScreen() {
           routeLoading={routeLoading}
           pauseDriverUpdates={isBooking}
           riderActiveRideStatus={riderActiveRideStatusForMap || null}
-          extraTopPadding={mapExtraTopPadding}
-          etaLabel={showPickupRouteEta && eta ? eta : null}
+          coveredTop={mapCoveredTop}
+          coveredBottom={ctaBottom + ctaHeight + 12}
+          sheetHeight={sheetCover}
+          visibleAreaRef={visibleAreaRef}
+          etaLabel={showPickupRouteEta && !riderMatched && eta ? eta : null}
           arriveByLabel={
-            showPickupRouteEta && routeArriveBy ? `Arrive by ${routeArriveBy}` : null
+            // Worked out as if leaving now, so it is wrong for a ride being scheduled.
+            showPickupRouteEta && !bookRideSheetOpen && (!riderMatched || tripUnderWay) && routeArriveBy ? `Arrive by ${routeArriveBy}` : null
           }
-          onRouteReady={(_coords) => {
-            if (deferRouteFit) return;
-            fitMapToPair(
-              mapRef.current as { animateToRegion?: (region: object, duration?: number) => void } | null,
-              maps.origin,
-              maps.destination
-            );
-          }}
         />
 
         <View
@@ -3044,6 +2988,7 @@ export default function HomeScreen() {
               style={tw.style(`ml-4 bg-white p-3 shadow-xl rounded-2xl overflow-hidden relative`, {
                 marginTop: -44,
                 marginRight: 64,
+                maxWidth: 480,
               })}
             >
               {/* X button to dismiss - positioned with padding from edges */}
@@ -3061,7 +3006,7 @@ export default function HomeScreen() {
               >
                 <AntDesign name="close" size={15} color="#666" />
               </TouchableOpacity>
-              <View style={tw`flex-row justify-between pr-7`}>
+              <View style={tw`flex-row justify-between pr-10`}>
                 <View style={tw`flex-1 min-w-0`}>
                   <Text
                     style={tw.style(`text-[15px] text-[#484C52]`, {
@@ -3076,13 +3021,13 @@ export default function HomeScreen() {
                     })}
                   >
                     {booking?.booking_date && booking.booking_date !== '' && booking.booking_date !== 'Select Date'
-                      ? formatBookingDate(booking.booking_date)
+                      ? formatBookingDate(booking.booking_date, "short")
                       : (booking as any)?.scheduled_at 
                         ? (() => {
                             try {
                               const date = new Date((booking as any).scheduled_at);
                               if (!isNaN(date.getTime())) {
-                                return formatBookingDate(date.toISOString().split('T')[0]);
+                                return formatBookingDate(getLocalBookingDateAndTime(date).booking_date, "short");
                               }
                             } catch {}
                             return "Select Date";
@@ -3237,8 +3182,21 @@ export default function HomeScreen() {
           )}
         </View>
 
-        {/* Recenter Button (Bottom Right) - Above Find Ride / Book a Ride */}
-        {hasValidLocation && location.latitude !== 0 && location.longitude !== 0 && (
+        {/* Keeps the clock and battery readable over busy map labels */}
+        <View
+          pointerEvents="none"
+          style={{
+            position: "absolute",
+            top: 0,
+            left: 0,
+            right: 0,
+            height: insets.top,
+            backgroundColor: "rgba(255,255,255,0.75)",
+          }}
+        />
+
+        {/* Recenter button: always clear of the buttons below, however many there are */}
+        {!sheetOpenOverMap && hasValidLocation && location.latitude !== 0 && location.longitude !== 0 && (
           <TouchableOpacity
             onPress={() => {
               if (mapRef.current && hasValidLocation) {
@@ -3260,7 +3218,7 @@ export default function HomeScreen() {
               position: "absolute",
               width: 48,
               height: 48,
-              bottom: insets.bottom + 16 + 120,
+              bottom: ctaBottom + ctaHeight + 12,
               right: Math.max(insets.right, 16),
               backgroundColor: "#FFFFFF",
               borderRadius: 24,
@@ -3285,16 +3243,19 @@ export default function HomeScreen() {
 
         {/* Where are you going? - single CTA (opens booking flow) */}
         <View
-          style={[
-            tw.style(`absolute left-0 right-0`, {
-              display: "flex",
-            }),
-            {
-              bottom: insets.bottom + 12,
-              paddingLeft: Math.max(insets.left, 20),
-              paddingRight: Math.max(insets.right, 20),
-            },
-          ]}
+          onLayout={(e) => setCtaHeight(Math.round(e.nativeEvent.layout.height))}
+          pointerEvents={sheetOpenOverMap ? "none" : "auto"}
+          style={{
+            // Hidden, not unmounted: a short sheet would otherwise leave these showing behind it.
+            opacity: sheetOpenOverMap ? 0 : 1,
+            position: "absolute",
+            alignSelf: "center",
+            width: "100%",
+            maxWidth: 600,
+            bottom: ctaBottom,
+            paddingLeft: Math.max(insets.left, 20),
+            paddingRight: Math.max(insets.right, 20),
+          }}
         >
           {(showDismissedBookingChip || showReturnToLiveRide) && (
             <View style={{ marginBottom: 8, gap: 8 }}>
@@ -3399,41 +3360,39 @@ export default function HomeScreen() {
             </View>
           )}
           {/* Where are you going? — opens find-ride flow (unchanged); only schedule actions open Book a Ride sheet */}
-          {!loading && (
-            <TouchableOpacity
-              onPress={() => {
-                openFindRideSheet();
-              }}
-              style={tw.style(
-                `rounded-full flex-row items-center`,
-                {
-                  backgroundColor: tw.color("base-green") ?? "#3C8F7C",
-                  paddingHorizontal: 18,
-                  paddingVertical: 16,
-                  shadowColor: "#000",
-                  shadowOffset: { width: 0, height: 6 },
-                  shadowOpacity: 0.12,
-                  shadowRadius: 10,
-                  elevation: 10,
-                }
-              )}
-              activeOpacity={0.7}
+          <TouchableOpacity
+            onPress={() => {
+              openFindRideSheet();
+            }}
+            style={tw.style(
+              `rounded-full flex-row items-center`,
+              {
+                backgroundColor: tw.color("base-green") ?? "#3C8F7C",
+                paddingHorizontal: 18,
+                paddingVertical: 16,
+                shadowColor: "#000",
+                shadowOffset: { width: 0, height: 6 },
+                shadowOpacity: 0.12,
+                shadowRadius: 10,
+                elevation: 10,
+              }
+            )}
+            activeOpacity={0.7}
+          >
+            <MaterialCommunityIcons
+              name="magnify"
+              size={22}
+              color="#FFFFFF"
+              style={tw`mr-3`}
+            />
+            <Text
+              style={tw.style(`text-[15px] text-white`, {
+                fontFamily: "RobotoRegular",
+              })}
             >
-              <MaterialCommunityIcons
-                name="magnify"
-                size={22}
-                color="#FFFFFF"
-                style={tw`mr-3`}
-              />
-              <Text
-                style={tw.style(`text-[15px] text-white`, {
-                  fontFamily: "RobotoRegular",
-                })}
-              >
-                Where are you going?
-              </Text>
-            </TouchableOpacity>
-          )}
+              Where are you going?
+            </Text>
+          </TouchableOpacity>
           {/* Schedule a ride for later — card CTA opens schedule sheet */}
           <TouchableOpacity
             onPress={() => {
@@ -3500,6 +3459,7 @@ export default function HomeScreen() {
           openVersion={bookRideOpenVersion}
           sheetOpen={bookRideSheetOpen}
           onSheetClose={() => setBookRideSheetOpen(false)}
+          onHeightChange={setSheetCover}
         />
       </Portal>
       <Portal>
@@ -3507,6 +3467,7 @@ export default function HomeScreen() {
           bottomSheetRef={rideSheetRef}
           sheetOpen={findRideSheetOpen}
           onStepChange={setFindRideStep}
+          onHeightChange={setSheetCover}
           getActiveRide={getActiveRide}
           onSheetClose={() => {
             setFindRideSheetOpen(false);
@@ -3590,6 +3551,7 @@ export default function HomeScreen() {
             }}
             chatOpenSignal={chatOpenKick}
             onDropoffPrompt={showDropoffPrompt}
+            onHeightChange={setSheetCover}
           />
         ) : null}
       </Portal>

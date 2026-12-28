@@ -45,7 +45,6 @@ export function ProgressBar({ label, state }: Props) {
     <View style={styles.wrap}>
       <View style={styles.topRow}>
         <Text style={styles.label}>{label}</Text>
-        <Text style={styles.percent}>{Math.round(progress * 100)}%</Text>
       </View>
       <View style={styles.track}>
         <Animated.View style={[styles.fill, { width }]} />
@@ -76,11 +75,6 @@ const styles = StyleSheet.create({
   label: {
     fontSize: 12,
     color: "#666",
-    fontFamily: "RobotoMedium",
-  },
-  percent: {
-    fontSize: 12,
-    color: BRAND_GREEN,
     fontFamily: "RobotoMedium",
   },
   track: {

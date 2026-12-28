@@ -8,6 +8,7 @@ import RideOffer from '../models/RideOffer.js';
 import UserWalletTransaction from '../models/UserWalletTransaction.js';
 import { processCancellation } from './escrowWalletService.js';
 import { MATCHING_STATUSES } from '../utils/rideStatus.js';
+import { driverCostOf } from '../utils/riderTotal.js';
 import rideMatchingService from './rideMatchingService.js';
 
 // Overridable in verify scripts (e.g. OFFER_WINDOW_MS=200) so timeout paths can be tested quickly.
@@ -75,6 +76,7 @@ function buildRidePayload(ride, offerId, expiresAt) {
       lng: ride.dropoffLocation.coordinates[0],
     },
     fare: ride.fare?.totalFare ?? 0,
+    cost: driverCostOf(ride),
     distance: ride.distance?.value || 0,
     duration: ride.duration?.estimated || 0,
     payment_method: ride.paymentMethod,
@@ -106,7 +108,7 @@ async function pushOfferToDriver(driver, ridePayload, rideId) {
 
   await recordOfferSent(rideId, driver._id);
 
-  const fareLabel = Math.round(Number(ridePayload.fare) || 0).toLocaleString();
+  const fareLabel = Math.round(Number(ridePayload.cost ?? ridePayload.fare) || 0).toLocaleString();
 
   const results = await Promise.allSettled([
     driverUserId

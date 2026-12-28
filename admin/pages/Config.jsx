@@ -263,7 +263,7 @@ function ConfigPage({ showToast, defaultTab }) {
       baseFare: parseFloat(vtModal.base_fare),
       perKmRate: parseFloat(vtModal.per_km_rate),
       perMinuteRate: parseFloat(vtModal.per_minute_rate),
-      ...(vtModal.minimum_fare !== '' ? { minimumFare: parseFloat(vtModal.minimum_fare) } : {}),
+      minimumFare: vtModal.minimum_fare !== '' ? parseFloat(vtModal.minimum_fare) : null,
       ...(vtModal.multiplier !== '' ? { multiplier: parseFloat(vtModal.multiplier) } : {}),
       capacity: parseInt(vtModal.capacity, 10) || 4,
       order: parseInt(vtModal.order, 10) || 0,
@@ -690,12 +690,13 @@ function ConfigPage({ showToast, defaultTab }) {
               </div>
               <div className="flex flex-col gap-1">
                 <label className="text-gray-700 dark:text-gray-300 font-medium">3. Minimum fare (₦)</label>
-                <p className="text-xs text-gray-500 dark:text-gray-400">Floor price — protects drivers; short trips charge at least this amount</p>
+                <p className="text-xs text-gray-500 dark:text-gray-400">Floor price — protects drivers; short trips charge at least this amount. ₦800 is used when this is empty or 0.</p>
                 <input
                   type="number"
                   min={0}
                   step={50}
-                  value={pricing.minimumFare ?? 800}
+                  value={pricing.minimumFare || ''}
+                  placeholder="800"
                   onChange={(e) => setPricing((p) => ({ ...p, minimumFare: parseFloat(e.target.value) || 0 }))}
                   className="w-full px-3 py-2 border rounded dark:bg-gray-800 dark:border-gray-600 dark:text-gray-200"
                 />
@@ -711,7 +712,7 @@ function ConfigPage({ showToast, defaultTab }) {
               </div>
               <div className="rounded-lg bg-gray-100 dark:bg-gray-700/50 p-3 text-sm text-gray-600 dark:text-gray-400">
                 <p className="font-medium text-gray-700 dark:text-gray-300 mb-1">Example (4 km trip)</p>
-                <p>₦{pricing.baseFare ?? 500} + (4 × ₦{pricing.perKmRate ?? 150}) = ₦{(pricing.baseFare ?? 500) + 4 * (pricing.perKmRate ?? 150)}. If below ₦{pricing.minimumFare ?? 800}, rider pays ₦{pricing.minimumFare ?? 800}.</p>
+                <p>₦{pricing.baseFare ?? 500} + (4 × ₦{pricing.perKmRate ?? 150}) = ₦{(pricing.baseFare ?? 500) + 4 * (pricing.perKmRate ?? 150)}. If below ₦{pricing.minimumFare || 800}, rider pays ₦{pricing.minimumFare || 800}.</p>
               </div>
               <button
                 type="button"
@@ -737,7 +738,7 @@ function ConfigPage({ showToast, defaultTab }) {
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div className="flex flex-col gap-1">
                     <label className="text-gray-700 dark:text-gray-300">Rider service charge (₦)</label>
-                    <p className="text-xs text-gray-500">Charged when driver marks arrived. ₦0 – ₦500</p>
+                    <p className="text-xs text-gray-500">Added to every ride, cash included (cash drivers owe it with their commission). ₦0 – ₦500</p>
                     <input type="number" min={0} max={500} step={10} value={fees?.riderServiceCharge ?? 100} onChange={(e) => setFees((p) => ({ ...(p || {}), riderServiceCharge: parseFloat(e.target.value) || 0 }))} className="w-full px-3 py-2 border rounded dark:bg-gray-800 dark:border-gray-600 dark:text-gray-200" />
                   </div>
                   <div className="flex flex-col gap-1">

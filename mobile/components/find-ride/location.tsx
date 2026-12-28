@@ -66,9 +66,13 @@ export const LocationView = ({
   const [selected, setSelected] = useState<{
     pickup: string;
     dropoff: string;
-  }>({
-    pickup: "",
-    dropoff: "",
+  }>(() => {
+    // Coming back from the vehicle step: show the places already chosen. The map and the fare
+    // still use them, and the rider had to type the drop-off again.
+    const chosen = (point: any) =>
+      screenLive && Number(point?.lat) && Number(point?.long) ? String(point.name || "") : "";
+    const draft = ride?.data as any;
+    return { pickup: chosen(draft?.origin), dropoff: chosen(draft?.destination) };
   });
   const [recentPlaces, setRecentPlaces] = useState<any[]>([]);
   const [editingPickup, setEditingPickup] = useState(false);
@@ -79,6 +83,8 @@ export const LocationView = ({
   const [focusedField, setFocusedField] = useState<"pickup" | "dropoff" | null>(
     null
   );
+  /** Coordinates of the pickup when it was filled in from GPS rather than chosen by the rider. */
+  const gpsPickupRef = useRef<{ lat: string; long: string } | null>(null);
   const searchBlurTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const searchPinned = focusedField != null;
   const keyboardSearchPinned = searchPinned && keyboardInset > 0;
@@ -252,8 +258,12 @@ export const LocationView = ({
       Math.abs(oLat - plat) < 1e-7 &&
       Math.abs(oLng - plng) < 1e-7;
     // Don't overwrite when user already chose a real pickup elsewhere (empty draft lat/long must NOT block GPS default)
-    const hasOtherOrigin = hasConcretePickupCoords && !isSameLocation;
+    // A pickup we filled in from GPS may still move to a better fix.
+    const ours = gpsPickupRef.current;
+    const isOurPickup = ours != null && ours.lat === String(oLat) && ours.long === String(oLng);
+    const hasOtherOrigin = hasConcretePickupCoords && !isSameLocation && !isOurPickup;
     if (hasOtherOrigin) return;
+    gpsPickupRef.current = { lat: preciseLocation.lat, long: preciseLocation.long };
 
     if (!isSameLocation) {
       setSelected((prev) => ({ ...prev, pickup: preciseLocation.name }));
@@ -637,7 +647,7 @@ export const LocationView = ({
               `h-[50px] border-l-2 border-dashed border-[#C8C7CC]`
             )}
           />
-          <Entypo name="location-pin" size={24} color="black" />
+          <Entypo name="location-pin" size={24} color="#F44336" />
         </View>
         ) : null}
 
